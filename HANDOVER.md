@@ -211,7 +211,10 @@ benchmarks/accuracy/laptop_stability.py (new). No build, commit, push or release
   folders, no error boxes, 223 unit tests pass.
 - Not verified: behaviour under Norton (the user's PC; the app is not launched there by Claude).
   The v65 exe was copied to the user's download folder for a manual try.
-- Not committed or released yet.
+- Released: commit `f070e74` on `v65` and `main`, tag `v65`, GitHub release v65 (latest) with
+  `ImageMacro-v65-Windows-x64.exe` 79,275,520 bytes; public download 200. Privacy scan before release:
+  diff, tracked files, launcher exe, 1185 payload files and 695 modules, release notes: none found;
+  commit and tag emails empty.
 
 ## Working agreement for future changes
 
