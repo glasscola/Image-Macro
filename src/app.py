@@ -37,7 +37,7 @@ from parallel_run import ParallelRun
 from tab_editor import TabEditor
 from app_extras import AppExtras
 
-APP_TITLE='Image Macro v63'
+APP_TITLE='Image Macro v64'
 CLOSE_WAIT=3.0
 BG='#f0f4f9'
 WHITE='#ffffff'
@@ -57,7 +57,7 @@ COLORS={'running':('#eaf0ff',BLUE),'done':(WHITE,'#166a50'),
 
 
 class App(AppExtras,TabEditor,WorkflowEditor,TkinterDnD.Tk):
-    APP_VERSION='v63'
+    APP_VERSION='v64'
 
     def __init__(self,path=None):
         super().__init__()
@@ -2186,6 +2186,8 @@ def main():
         single_instance.request_open(path)
         single_instance.bring_forward()
         return
+    import unpack_cleanup
+    unpack_cleanup.clean_later()  # folders a killed one-file start left in %TEMP%
     App(path).mainloop()
 
 

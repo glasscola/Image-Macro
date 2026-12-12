@@ -208,6 +208,16 @@ class Messages(unittest.TestCase):
         self.assertTrue(log.exists())
         self.assertIn('ValueError', log.read_text(encoding='utf-8'))
 
+    def test_damaged_project_file_has_its_own_sentence(self):
+        import json
+        from error_report import GENERIC, public_message
+        try:
+            json.loads('{ not json')
+        except ValueError as error:
+            said = public_message(error)
+        self.assertNotEqual(said, GENERIC)
+        self.assertIn('손상', said)
+
     def test_blocked_input_has_its_own_sentence(self):
         from automation_errors import InputBlocked
         from error_report import GENERIC, public_message
@@ -407,6 +417,41 @@ class Settings(unittest.TestCase):
         self.assertEqual([Path(p).stem for p in values['recent']], ['a.imacro', 'b.imacro'])
 
 
+class UnpackCleanup(unittest.TestCase):
+    def make(self, base, name, ours=True, age=600):
+        folder = Path(base) / name
+        folder.mkdir()
+        if ours:
+            (folder / 'image-macro.ico').write_bytes(b'x')
+            (folder / 'tkinterdnd2').mkdir()
+        (folder / 'python314.dll').write_bytes(b'x')
+        when = time.time() - age
+        os.utime(folder, (when, when))
+        return folder
+
+    def test_only_old_unused_folders_of_this_program_are_removed(self):
+        import unpack_cleanup
+        with tempfile.TemporaryDirectory() as base:
+            left = self.make(base, '_MEI1001')
+            other = self.make(base, '_MEI1002', ours=False)
+            own = self.make(base, '_MEI1003')
+            fresh = self.make(base, '_MEI1004', age=5)
+            busy = self.make(base, '_MEI1005')
+            with open(busy / 'python314.dll', 'rb'):
+                removed = unpack_cleanup.clean(base, own)
+            self.assertEqual(removed, ['_MEI1001'])
+            self.assertFalse(left.exists())
+            for kept in (other, own, fresh, busy):
+                self.assertTrue((kept / 'python314.dll').exists(), kept.name)
+
+    def test_a_removal_cut_short_is_finished_next_time(self):
+        import unpack_cleanup
+        with tempfile.TemporaryDirectory() as base:
+            half = self.make(base, '_MEI2001-old', ours=False)
+            self.assertEqual(unpack_cleanup.clean(base, Path(base) / 'none'), ['_MEI2001-old'])
+            self.assertFalse(half.exists())
+
+
 class RunRecords(unittest.TestCase):
     def test_only_newest_twenty_are_kept(self):
         import app_extras
@@ -417,6 +462,39 @@ class RunRecords(unittest.TestCase):
             records = sorted(app_extras.run_folder().glob('run-*.txt'))
             self.assertEqual(len(records), app_extras.RUN_RECORDS)
             self.assertIn('줄 24', records[-1].read_text(encoding='utf-8'))
+
+    def test_two_runs_in_one_second_keep_two_records(self):
+        import app_extras
+        with tempfile.TemporaryDirectory() as folder, patch.dict(os.environ, {'LOCALAPPDATA': folder}):
+            when = datetime(2026, 12, 12, 8, 0, 0, 500000)
+            first = app_extras.save_run_record(['첫 실행'], '완료', when)
+            second = app_extras.save_run_record(['둘째 실행'], '완료', when)
+            self.assertNotEqual(first, second)
+            texts = [r.read_text(encoding='utf-8') for r in app_extras.run_folder().glob('run-*.txt')]
+            self.assertEqual(len(texts), 2)
+            self.assertTrue(any('첫 실행' in t for t in texts) and any('둘째 실행' in t for t in texts))
+
+    def test_update_check_says_when_the_server_gives_no_release(self):
+        import queue, urllib.error
+        import app_extras
+
+        class Holder:
+            APP_VERSION = 'v63'
+            settings = dict(update_check=True, last_update_check=0)
+        holder = Holder()
+        holder.queue = queue.Queue()
+        refused = urllib.error.HTTPError(app_extras.RELEASES, 404, 'Not Found', {}, None)
+        with tempfile.TemporaryDirectory() as folder, patch.dict(os.environ, {'LOCALAPPDATA': folder}), \
+                patch('app_extras.urllib.request.urlopen', side_effect=refused):
+            app_extras.AppExtras.check_update_later(holder, force=True)
+            kind, (tag, _, _) = holder.queue.get(timeout=5)
+            import error_report
+            for handler in list(error_report._logger.handlers if error_report._logger else []):
+                handler.close()
+                error_report._logger.removeHandler(handler)
+            error_report._logger = None
+        self.assertEqual(kind, 'update_result')
+        self.assertIs(tag, False)
 
     def test_version_compare(self):
         from app_extras import version_number

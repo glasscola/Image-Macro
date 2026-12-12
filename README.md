@@ -6,11 +6,19 @@ Windows 화면에서 지정한 이미지가 보이면 마우스와 키보드 행
 
 ## 설치와 사용
 
-1. [최신 Windows x64 배포](https://github.com/glasscola/Image-Macro/releases/latest)에서 ZIP을 내려받아 모두 풉니다.
-2. 압축을 푼 Image Macro 폴더의 `Image Macro.exe`를 실행합니다.
+1. [최신 Windows x64 배포](https://github.com/glasscola/Image-Macro/releases/latest)에서 `Image Macro.exe`를 내려받습니다. 압축을 풀 필요가 없습니다.
+2. 내려받은 `Image Macro.exe`를 실행합니다.
 3. **화면에서 대상 선택**으로 이미지를 등록하고, 카드 안의 **이 이미지가 보이면 할 행동**으로 클릭이나 녹화를 추가합니다.
 
 [한국어 사용설명서 PDF (v14 화면)](docs/ImageMacro-v14-Manual-KO.pdf) · [v16 실제 클릭 검증 결과](docs/ImageMacro-v16-Benchmark-KO.md)
+
+## v64에서 바뀐 점
+
+- **실행 파일 하나로 배포합니다.** 압축 파일 대신 `Image Macro.exe` 하나만 내려받아 바로 실행합니다.
+  - 실행하면 임시 폴더에 프로그램 파일을 풀어서 쓰기 때문에 처음 창이 뜨기까지 몇 초 걸립니다. 끝나면 그 폴더를 지우고, 강제 종료로 남은 폴더도 다음에 실행할 때 지웁니다.
+- 1초 안에 실행이 두 번 끝나도 실행 기록이 각각 남습니다.
+- 손상된 프로젝트 파일을 열면 "프로젝트 파일이 손상되었거나 Image Macro 파일이 아닙니다."라고 알려 줍니다.
+- 새 버전을 확인할 수 없을 때 원인에 맞는 안내를 보여 줍니다.
 
 ## v63에서 바뀐 점
 

@@ -4,11 +4,11 @@ Updated: 2026-12-12
 
 ## 2026-12-12 · Current working copy
 
-- Open `E:\바탕화면\ai code\Image Macro` in VS Code, Claude Code or Codex. This junction points to `E:\Codex\Codex\2026-11-17\rlg\work\github-image-macro`. Both paths edit the same files. Preserve the target and its parents during cleanup.
-- The working directory was in use when the desktop layout was set up. The junction preserves the active session. A future physical move requires closing the processes holding the original directory and updating the desktop link and inventory together.
-- At the time of the path check the branch was `v63`, HEAD `e7c5cbe`. Before this note changed, 12 tracked files had edits and 9 files were untracked. Check `git status --short --branch` again before editing. Preserve the in-progress work. Branch names do not establish release status.
-- `git fsck --full --no-dangling` succeeded through the desktop path. No application build, release or functional test was part of this workspace change.
+- Working folder: `E:\바탕화면\ai code\Image Macro` (a real folder since 2026-12-12 21:12; it replaced the junction). Open this folder in VS Code, Claude Code or Codex.
+- It was copied with robocopy (1,709 files, 517 MB, 0 failed) from `E:\Codex\Codex\2026-11-17\rlg\work\github-image-macro`, including `.git`, `build` and `dist`. Branch `v63`, HEAD `36fab03`, working tree clean, `git fsck --full` passed, index identical to the old folder.
+- The old folder is still on disk because the session that made the copy had it open. Do not edit it. Delete it after closing VS Code and every terminal that uses it; check first that it has no commits or edits the new folder lacks (`git status`, `git log -1`).
 - Local handover: `E:\obsidian\00_AI\Image Macro 인수인계.md`. Archive inventory: `E:\obsidian\00_AI\프로젝트 보관 인수인계.md`.
+- Standing rule from the user: keep the user's own edits, work only on the requested scope, run related tests (program runs on the test laptop), record changes and results in both handovers; commit, push and release only when the user asks.
 
 ## Historical baseline before the first handover
 
@@ -69,14 +69,14 @@ Updated: 2026-12-12
   - Speed (median): target visible quick 27 ms (v16) / 37 (v59) / 44 (v60); no target full pass 651 / 107 / 712 ms. v42-v59 were fast only because they stopped early.
   - v60 remaining failures (100 of 990): re-rendered text buttons 41, repeated-region ambiguity 28, blurred/JPEG small icons 24, text decoy clicked 4, other 3.
 - Proposals only (not decided): T1 OCR text confirmation (+2~4%p, confidence 6/10), T2 skip unchanged screen areas, T3 stage consolidation, T4 real-screen corpus + gate, F1 state variants, F2 anchor-relative search, F3 test-this-step, F4 fallback step. Confidence now scored 0-10 at the user's request.
-- Decided by user: verification on the laptop `byeong` over Tailscale (not as a monitor). Google images rejected as test data (no ground truth/DPI/states); plan is UI Automation-based auto-collection on the laptop.
-- Laptop: i5-1340P, 16 GB, 2880x1800 at 200 %, one display, no Python (ship tools as exe). OpenSSH (Win32-OpenSSH 10.4 via winget) running, firewall rule `sshd-desktop` allows only 100.91.197.65, key-only login (password and keyboard-interactive off; `sshd_config.bak` kept). Key on this PC: `%USERPROFILE%\.ssh\id_ed25519_byeong` (stored there, not in any note). To turn off afterwards: `Stop-Service sshd; Set-Service sshd -StartupType Disabled; Remove-NetFirewallRule -Name sshd-desktop`.
+- Decided by user: verification on the test laptop over Tailscale (not as a monitor). Google images rejected as test data (no ground truth/DPI/states); plan is UI Automation-based auto-collection on the laptop.
+- Laptop: i5-1340P, 16 GB, 2880x1800 at 200 %, one display, no Python (ship tools as exe). OpenSSH (Win32-OpenSSH 10.4 via winget) running, firewall rule `sshd-desktop` allows only the development PC's Tailscale address, key-only login (password and keyboard-interactive off; `sshd_config.bak` kept). Key on this PC: a dedicated key under `%USERPROFILE%\.ssh` (stored there, not in any note). To turn off afterwards: `Stop-Service sshd; Set-Service sshd -StartupType Disabled; Remove-NetFirewallRule -Name sshd-desktop`.
 - Release of v60 (merge, push, GitHub release) still awaits user confirmation.
 
 ### 2026-12-12 — v60 released; v61 built (OCR, learning, anchors, alternates, step test)
 
 - Released v60: `a2d9054` pushed to `main` (fast-forward), branch `v60-accuracy` pushed, GitHub release v60 with ImageMacro-v60-Windows-x64.zip (78,355,343 bytes, upload confirmed). Before release v60 was launched on the laptop (title "Image Macro v60", responding).
-- User decisions: verification runs on the laptop `byeong`; web/Google images may be used for local measurement only (`benchmarks/local_images/`, gitignored), never committed; speed option A chosen (heavy last pass every 2 s); accuracy goal = correct or safely held, 0 wrong clicks.
+- User decisions: verification runs on the test laptop; web/Google images may be used for local measurement only (`benchmarks/local_images/`, gitignored), never committed; speed option A chosen (heavy last pass every 2 s); accuracy goal = correct or safely held, 0 wrong clicks.
 - v61 changes (branch `v61`):
   - `src/text_ocr.py`, `src/recognition_text.py`: Windows OCR confirms labels re-rendered at another size; proposals from half-resolution correlation, filtered by color and fill, accepted only on exact text. Stage `text` in `search_regions` after outline; recheck path for method `text`.
   - `src/recognition.py`: final pass (`recovery='final'`) skips stages already run (identical results); per-search frame/Screen cache (`_FRAMES`); `heavy=False` stops before the final pass.
@@ -123,10 +123,73 @@ Updated: 2026-12-12
 - Features: `app_extras.py` (settings dialog, configurable hotkeys also excluded from recordings, recent list, pystray tray, schedules `p['schedules']`, run records `logs/runs` keep 20, export, update check against GitHub releases, learned looks saved when `p['keep_learned']`), `settings.py` (`%APPDATA%\ImageMacro\settings.json`), value steps `value_set`/`value_if` (`core.VALUE_OPS/VALUE_TESTS`, `workflow_editor.value_dialog`), look-alike/web controls (`ui_target.pick`, `index/count/parent/web`), `elevation.py` + `ElevatedWindow`, saver (`stillness.py`, `Runner.saving`, skip unchanged searches, `SAVER_*`).
 - Not adopted (measured): DXGI dirty rectangles (own comparison 7.7-16.7 ms per 2880x1800 frame); "confirm at the moment it appears" (no gain, one 10 s slowdown; removed).
 - Bugs found by laptop runs and fixed: editor froze opening a project with a value step (label wrap feedback loop, latent since v62; labels now `width=1`); window size saved as 1x1 before mapping (now only when mapped, tiny sizes rejected on load); saver had no effect until searches were skipped on an unchanged screen; tests depended on the foreground window (elevated check now off in those tests).
-- Verification (laptop `byeong`, all runs there; desktop only for builds and headless tests): see `benchmarks/accuracy/README.md` v63. 218 unit tests pass; second start 0.41 s; tray hide/show; schedule on open 2.6 s; F9/F10 via the editor's listener with a physical-key event (pynput ignores injected keys by design); frozen window 0.31-0.39 s; memory 62.2/63 MB; saver CPU 158 % -> 78 %; resolution change found 0.59-0.78 s; elevated Notepad detected and click stopped; Edge 6/6 same place 12-21 ms (alone); accuracy laptop v62 38/48 = v63 38/48, gate 312/299/298 (desktop computation).
+- Verification (test laptop, all runs there; desktop only for builds and headless tests): see `benchmarks/accuracy/README.md` v63. 218 unit tests pass; second start 0.41 s; tray hide/show; schedule on open 2.6 s; F9/F10 via the editor's listener with a physical-key event (pynput ignores injected keys by design); frozen window 0.31-0.39 s; memory 62.2/63 MB; saver CPU 158 % -> 78 %; resolution change found 0.59-0.78 s; elevated Notepad detected and click stopped; Edge 6/6 same place 12-21 ms (alone); accuracy laptop v62 38/48 = v63 38/48, gate 312/299/298 (desktop computation).
 - Release: commit `ee3a96b` on `v63`; pushed `v63` and fast-forwarded `main` (this also publishes the v61/v62 commits in history; no v61/v62 releases); tag `v63`; GitHub release v63 (Latest) with `ImageMacro-v63-Windows-x64.zip` 79,273,811 bytes, laptop self-check from the zip: OCR true, read "저장", controls true. No images committed; the ZIP holds only Tk's own logo GIFs.
 - Open: Edge lookups pass the 0.3 s limit under heavy CPU load (falls back to image search); the scope UI, settings dialog and value dialog were exercised by script/tests, not by hand; laptop test task leaves an elevated Notepad if a run is interrupted (close with `taskkill /f /im notepad.exe` over SSH).
 - Next: user review; decide whether to delete the merged local branches.
+
+### 2026-12-12 — Stability check (Obsidian "코드 안정화 체크리스트"), 3 fixes, not committed
+
+Checked v63 against the 14-item checklist on the laptop (2880x1800, 200%) with
+`benchmarks/accuracy/laptop_stability.py` (run through `laptop_v63.exe --pyfile`).
+Baseline: the v62 build and v62 source on the same laptop.
+
+Results
+- 01/02 start: window ready 0.60-0.80 s (v62 0.59-0.98). RAM at ready 73-75 MB, 60 s later
+  80.8-82.7 MB (v62 70-71.5 / 71.7 MB, +13%, within the +15 MB limit set). No child processes.
+- 03 100 runs: v63 working set 129.0 -> 135.8 MB (v62 125.6 -> 132.7, same slope). 300 runs:
+  Python heap +0.36 MB over 250 runs (tracemalloc, no growing object); private bytes level off
+  near 574-578 MB after ~200 runs; working set fell to 118 MB 60 s after the runs.
+  Run time median 0.32 s, first 10 vs last 10 0.306 / 0.316 s.
+- 04 idle CPU 0.99-2.5 % (v62 0.47-1.56 %), 1.2 % after 100 runs; no file written while idle.
+- 05 settings/schedule/log windows 10x each: threads 2 -> 2, timers 3 -> 2, old hotkey
+  listeners alive 0, one F9 = one run, one record.
+- 06 F9 10x = one run; save 10x = file loads, 3 backups, no .tmp.
+  FOUND: two runs ending in the same second wrote one record (name to the second). FIXED.
+- 07 stop A + F9 at once: B is refused while A ends (no overwrite); next F9 runs B (완료, 횟수 = 7),
+  separate records.
+- 08 busy full-screen search + 1290 run requests: UI gap median 31 ms, max 45-62 ms, stop 0.10 s,
+  queue empty, no extra run.
+- 09 close during run: exits 0.26 s; force kill 0.39 s; restart window 1.05 / 1.26 s, 1 process,
+  file free, error.log empty.
+- 10 saving process killed 20x (7.5 MB file): opened 20/20; failing replace keeps old content.
+  .tmp left after 4 of 20 kills (replaced by the next save).
+- 11 100 runs: run records 20 (cap), error.log 0 B, %TEMP% +0.
+- 12 broken file, damaged file with backup, missing image -> retry, failing save -> retry,
+  elevated window -> retry once it is gone: all recover without restart.
+  FOUND: broken JSON showed the generic sentence. FIXED (own sentence).
+  FOUND: update check always fails (HTTP 404) because the repository is private; the message
+  wrongly said to check the internet. FIXED (server-answer message). Making the repo public or
+  another release feed is the user's decision.
+- 13 projects written by v60/v61/v62 source open, keep step kinds, re-save and reopen
+  (5 kinds each: their validate refused the all-kinds sample).
+- Unit tests on the laptop: 221 pass (3 new).
+
+Changed: src/app_extras.py (record names with ms and never reused; HTTPError -> own message),
+src/error_report.py (damaged project sentence), src/test_v63.py (+3 tests),
+benchmarks/accuracy/laptop_stability.py (new). No build, commit, push or release.
+
+### 2026-12-12 — v64 released as one exe (privacy checked)
+
+- Request: release as an exe, not a ZIP; leave no temporary folder after a forced close; check
+  personal data (Obsidian rule) before committing and releasing.
+- `ImageMacro.spec` builds one file (`dist/Image Macro.exe`, 78.96 MB). `src/unpack_cleanup.py`:
+  at start (and once more 70 s later) removes `%TEMP%\_MEI*` folders of earlier Image Macro starts
+  (own marker files, older than 60 s, not in use: renamed first, which Windows refuses while files
+  are open); an interrupted removal (`-old`) is finished next time. Title/version v64. README updated.
+- Laptop (one-file exe): self-check OCR true, read "저장", controls true; 222 unit tests pass (+1 file
+  test run headless on the desktop); window ready 6.1-6.4 s (folder build 0.6-0.8 s: unpacking);
+  60 s RAM 94.4-94.9 MB over 2 processes (launcher + program); idle CPU 0.26-0.99 %; second start
+  exits 5.8-8.2 s; schedule on open, tray, close during run (0.86 s) pass; after killing every
+  process the folder is gone from %TEMP% 68.6 s after the next start, and one normal start removed
+  all 4 earlier leftovers.
+- Privacy: the remote history had been rewritten without personal email (Obsidian "AI 프로그램 개발",
+  2026-12-12); this work was moved onto `origin/v63` (new branch `v64`), the old local history is not
+  pushed. Commits use an empty author email like the remote. Removed the laptop name, its Tailscale
+  address and key file name from this file and an account-name default from
+  `laptop_stability.py`. Tracked files and all 1196 exe entries / 695 bundled modules: no personal
+  identifiers found. The repository is public, so the update check now reaches the release API (200).
+- Release: see the GitHub release v64 (asset `Image Macro.exe`).
 
 ## Working agreement for future changes
 

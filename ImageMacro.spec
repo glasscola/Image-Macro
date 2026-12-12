@@ -21,6 +21,7 @@ analysis = Analysis(
     excludes=['matplotlib', 'scipy', 'pandas', 'torch'],
 )
 pyz = PYZ(analysis.pure)
-exe = EXE(pyz, analysis.scripts, [], exclude_binaries=True, name='Image Macro',
+# One file: the release is a single Image Macro.exe (unpacked to a temporary
+# folder at start and removed again when the program ends).
+exe = EXE(pyz, analysis.scripts, analysis.binaries, analysis.datas, [], name='Image Macro',
           console=False, upx=False, icon=icon)
-collection = COLLECT(exe, analysis.binaries, analysis.datas, upx=False, name='Image Macro')

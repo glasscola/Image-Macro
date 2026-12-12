@@ -9,6 +9,7 @@ import re
 import threading
 import time
 import tkinter as tk
+import urllib.error
 import urllib.request
 import webbrowser
 from datetime import datetime
@@ -41,7 +42,14 @@ def run_folder():
 def save_run_record(lines, status, when=None):
     """Write one run's record and keep only the newest RUN_RECORDS files."""
     when = when or datetime.now()
-    target = run_folder() / f'run-{when:%Y%m%d-%H%M%S}.txt'
+    # Milliseconds in the name, and never an existing name: two runs that end
+    # in the same second each keep their own record.
+    stamp = f'run-{when:%Y%m%d-%H%M%S}-{when.microsecond // 1000:03d}'
+    target = run_folder() / f'{stamp}.txt'
+    extra = 1
+    while target.exists():
+        target = run_folder() / f'{stamp}-{extra}.txt'
+        extra += 1
     head = f'Image Macro 실행 기록 · {when:%Y-%m-%d %H:%M:%S} · {status}\n\n'
     target.write_text(head + '\n'.join(lines) + '\n', encoding='utf-8')
     records = sorted(run_folder().glob('run-*.txt'))
@@ -454,6 +462,12 @@ class AppExtras:
                     page = RELEASE_PAGE
                 newer = version_number(tag) > current
                 self.queue.put(('update_result', (tag if newer else '', page, force)))
+            except urllib.error.HTTPError as error:
+                # The server answered but gave no release (for example the
+                # repository is not public): not a connection problem.
+                log_error('새 버전 확인', error)
+                if force:
+                    self.queue.put(('update_result', (False, '', force)))
             except Exception as error:
                 log_error('새 버전 확인', error)
                 if force:
@@ -465,6 +479,9 @@ class AppExtras:
         self.save_settings()
         if tag is None:
             messagebox.showinfo('새 버전 확인', '지금은 확인할 수 없습니다. 인터넷 연결을 확인하세요.', parent=self)
+            return
+        if tag is False:
+            messagebox.showinfo('새 버전 확인', '배포 정보를 받지 못했습니다. 배포 페이지에서 직접 확인하세요.', parent=self)
             return
         if not tag:
             if force:

@@ -8,6 +8,7 @@ Nothing is sent anywhere. Screen images and typed text are not written.
 """
 import logging
 import logging.handlers
+import json
 import os
 import re
 import threading
@@ -95,6 +96,8 @@ def public_message(error):
         return '파일에 접근할 권한이 없습니다. 다른 폴더를 고르거나 파일이 열려 있지 않은지 확인하세요.'
     if isinstance(error, (FileNotFoundError, IsADirectoryError)):
         return '파일을 찾을 수 없습니다.'
+    if isinstance(error, (json.JSONDecodeError, UnicodeDecodeError)):
+        return '프로젝트 파일이 손상되었거나 Image Macro 파일이 아닙니다.'
     if isinstance(error, MemoryError):
         return '메모리가 부족합니다. 다른 프로그램을 닫고 다시 시도하세요.'
     if isinstance(error, _INTERNAL):
