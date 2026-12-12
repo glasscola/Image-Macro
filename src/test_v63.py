@@ -409,6 +409,15 @@ class Settings(unittest.TestCase):
         settings.save(dict(settings.DEFAULTS, geometry='900x650+40+30'))
         self.assertEqual(settings.load()['geometry'], '900x650+40+30')
 
+    def test_old_update_notice_choices_are_ignored(self):
+        import settings
+        settings.path().write_text(json.dumps(dict(update_check=True, last_update_check=5.0,
+                                                   skipped_version='v70', tray_on_close=True)), encoding='utf-8')
+        values = settings.load()
+        self.assertTrue(values['tray_on_close'])
+        for gone in ('update_check', 'last_update_check', 'skipped_version'):
+            self.assertNotIn(gone, values)
+
     def test_recent_list_keeps_newest_first_without_duplicates(self):
         import settings
         values = settings.load()
@@ -473,34 +482,6 @@ class RunRecords(unittest.TestCase):
             texts = [r.read_text(encoding='utf-8') for r in app_extras.run_folder().glob('run-*.txt')]
             self.assertEqual(len(texts), 2)
             self.assertTrue(any('첫 실행' in t for t in texts) and any('둘째 실행' in t for t in texts))
-
-    def test_update_check_says_when_the_server_gives_no_release(self):
-        import queue, urllib.error
-        import app_extras
-
-        class Holder:
-            APP_VERSION = 'v63'
-            settings = dict(update_check=True, last_update_check=0)
-        holder = Holder()
-        holder.queue = queue.Queue()
-        refused = urllib.error.HTTPError(app_extras.RELEASES, 404, 'Not Found', {}, None)
-        with tempfile.TemporaryDirectory() as folder, patch.dict(os.environ, {'LOCALAPPDATA': folder}), \
-                patch('app_extras.urllib.request.urlopen', side_effect=refused):
-            app_extras.AppExtras.check_update_later(holder, force=True)
-            kind, (tag, _, _) = holder.queue.get(timeout=5)
-            import error_report
-            for handler in list(error_report._logger.handlers if error_report._logger else []):
-                handler.close()
-                error_report._logger.removeHandler(handler)
-            error_report._logger = None
-        self.assertEqual(kind, 'update_result')
-        self.assertIs(tag, False)
-
-    def test_version_compare(self):
-        from app_extras import version_number
-        self.assertGreater(version_number('v64'), version_number('v63'))
-        self.assertGreater(version_number('v63.1'), version_number('v63'))
-        self.assertEqual(version_number('latest'), (0, 0))
 
 
 class Saver(unittest.TestCase):

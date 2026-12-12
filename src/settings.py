@@ -1,5 +1,5 @@
 """Settings kept between starts: recent projects, window place, hotkeys,
-tray and update choices. Stored per Windows user in
+and tray choices. Stored per Windows user in
 %APPDATA%\\ImageMacro\\settings.json; a broken file means defaults."""
 import json
 import os
@@ -7,8 +7,7 @@ from pathlib import Path
 
 KEYS = tuple(f'f{i}' for i in range(1, 13))
 DEFAULTS = dict(recent=[], geometry='1060x720', hotkeys=dict(run='f9', stop='f10', record_end='f7'),
-                tray_on_close=False, hide_while_running=False, update_check=True, last_update_check=0.,
-                skipped_version='')
+                tray_on_close=False, hide_while_running=False)
 RECENT = 10
 
 
@@ -43,13 +42,9 @@ def _clean(data):
         merged = dict(DEFAULTS['hotkeys'], **chosen)
         if len(set(merged.values())) == len(merged):
             out['hotkeys'] = merged
-    for key in ('tray_on_close', 'hide_while_running', 'update_check'):
+    for key in ('tray_on_close', 'hide_while_running'):
         if isinstance(data.get(key), bool):
             out[key] = data[key]
-    if isinstance(data.get('last_update_check'), (int, float)):
-        out['last_update_check'] = float(data['last_update_check'])
-    if isinstance(data.get('skipped_version'), str) and len(data['skipped_version']) < 40:
-        out['skipped_version'] = data['skipped_version']
     return out
 
 

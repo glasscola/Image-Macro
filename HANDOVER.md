@@ -216,6 +216,21 @@ benchmarks/accuracy/laptop_stability.py (new). No build, commit, push or release
   diff, tracked files, launcher exe, 1185 payload files and 695 modules, release notes: none found;
   commit and tag emails empty.
 
+### 2026-12-12 — v66 released: new-version notice removed
+
+- Request: remove the new-version notice, then commit and release.
+- Removed: `app_extras` check/result/constants/`version_number`, its menu item and settings option,
+  the start-up check in `app.py`, settings keys `update_check`/`last_update_check`/`skipped_version`
+  (old settings files load; the keys are ignored), 2 tests; added 1 test for old settings. The app no
+  longer connects to the internet (no GitHub API address left in the bundled code). README updated.
+  `laptop_stability.py` ui section no longer checks the notice. Version v66.
+- Laptop: 222 unit tests pass; first start 7.74 s (one time), later 0.73-0.82 s, restart after kill
+  0.76 s, second start 1 program/1 window, 5 quick first starts 1 program, old folder removed,
+  in-use folder kept, self-check OK, no error boxes, no _MEI folders.
+- Privacy scan before release: diff, tracked files, launcher, payload, modules, notes: none; commit and
+  tag emails empty.
+- Release: GitHub release v66 with `ImageMacro-v66-Windows-x64.exe`.
+
 ## Working agreement for future changes
 
 For each application update, append a dated entry here and to `E:\obsidian\00_AI\Image Macro 인수인계.md`. Record:

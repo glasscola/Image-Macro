@@ -3,15 +3,8 @@ tray icon, scheduled runs, saved run records and the new-version notice.
 
 Each piece degrades quietly: if the tray library, the network or the settings
 folder is unavailable, the editor keeps working without it."""
-import json
 import os
-import re
-import threading
-import time
 import tkinter as tk
-import urllib.error
-import urllib.request
-import webbrowser
 from datetime import datetime
 from pathlib import Path
 from tkinter import filedialog, messagebox, ttk
@@ -21,16 +14,8 @@ import settings as stored
 from error_report import folder as log_folder, log_error, report
 from macro_tabs import tab_count, tab_steps
 
-RELEASES = 'https://api.github.com/repos/glasscola/Image-Macro/releases/latest'
-RELEASE_PAGE = 'https://github.com/glasscola/Image-Macro/releases/'
-UPDATE_EVERY = 24 * 3600
 RUN_RECORDS = 20
 HOTKEY_LABELS = {'run': '실행 시작', 'stop': '실행 정지', 'record_end': '녹화 끝내기'}
-
-
-def version_number(text):
-    found = re.search(r'(\d+)(?:\.(\d+))?', text or '')
-    return (int(found.group(1)), int(found.group(2) or 0)) if found else (0, 0)
 
 
 def run_folder():
@@ -169,8 +154,7 @@ class AppExtras:
         options = {}
         for row, (key, label) in enumerate([
                 ('tray_on_close', '닫기(X)를 누르면 알림 영역으로 숨기기'),
-                ('hide_while_running', '실행하는 동안 창을 알림 영역으로 숨기기'),
-                ('update_check', '하루 한 번 새 버전 확인')], 5):
+                ('hide_while_running', '실행하는 동안 창을 알림 영역으로 숨기기')], 5):
             var = tk.BooleanVar(value=self.settings[key])
             tk.Checkbutton(body, text=label, variable=var).grid(row=row, column=0, columnspan=2, sticky='w')
             options[key] = var
@@ -443,66 +427,11 @@ class AppExtras:
             self.event('log', f'실행 중 찾은 모양 {added}개를 단계에 저장했습니다. 프로젝트를 저장하면 남습니다.')
         return added
 
-    # ----- new version notice -----------------------------------------------
-    def check_update_later(self, force=False):
-        if not force and (not self.settings['update_check'] or
-                          time.time() - self.settings['last_update_check'] < UPDATE_EVERY):
-            return
-        current = version_number(self.APP_VERSION)
-
-        def work():
-            try:
-                request = urllib.request.Request(RELEASES, headers={
-                    'User-Agent': 'ImageMacro', 'Accept': 'application/vnd.github+json'})
-                with urllib.request.urlopen(request, timeout=6) as response:
-                    data = json.loads(response.read(200_000).decode('utf-8'))
-                tag = str(data.get('tag_name', ''))[:40]
-                page = str(data.get('html_url', ''))
-                if not page.startswith(RELEASE_PAGE):
-                    page = RELEASE_PAGE
-                newer = version_number(tag) > current
-                self.queue.put(('update_result', (tag if newer else '', page, force)))
-            except urllib.error.HTTPError as error:
-                # The server answered but gave no release (for example the
-                # repository is not public): not a connection problem.
-                log_error('새 버전 확인', error)
-                if force:
-                    self.queue.put(('update_result', (False, '', force)))
-            except Exception as error:
-                log_error('새 버전 확인', error)
-                if force:
-                    self.queue.put(('update_result', (None, '', force)))
-        threading.Thread(target=work, daemon=True).start()
-
-    def update_result(self, tag, page, force):
-        self.settings['last_update_check'] = time.time()
-        self.save_settings()
-        if tag is None:
-            messagebox.showinfo('새 버전 확인', '지금은 확인할 수 없습니다. 인터넷 연결을 확인하세요.', parent=self)
-            return
-        if tag is False:
-            messagebox.showinfo('새 버전 확인', '배포 정보를 받지 못했습니다. 배포 페이지에서 직접 확인하세요.', parent=self)
-            return
-        if not tag:
-            if force:
-                messagebox.showinfo('새 버전 확인', '지금 쓰는 판이 최신입니다.', parent=self)
-            return
-        if tag == self.settings['skipped_version'] and not force:
-            return
-        if messagebox.askyesno('새 버전', f'새 판 {tag}이(가) 나왔습니다. 내려받는 페이지를 열까요?\n'
-                                        '(아니요를 누르면 이 판은 다시 알리지 않습니다.)', parent=self):
-            webbrowser.open(page)
-        else:
-            self.settings['skipped_version'] = tag
-            self.save_settings()
-
     def extra_event(self, kind, value):
         if kind == 'run_request':
             self.run_request()
         elif kind == 'tray':
             self.tray_event(value)
-        elif kind == 'update_result':
-            self.update_result(*value)
         else:
             return False
         return True

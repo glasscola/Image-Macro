@@ -37,7 +37,7 @@ from parallel_run import ParallelRun
 from tab_editor import TabEditor
 from app_extras import AppExtras
 
-APP_TITLE='Image Macro v65'
+APP_TITLE='Image Macro v66'
 CLOSE_WAIT=3.0
 BG='#f0f4f9'
 WHITE='#ffffff'
@@ -57,7 +57,7 @@ COLORS={'running':('#eaf0ff',BLUE),'done':(WHITE,'#166a50'),
 
 
 class App(AppExtras,TabEditor,WorkflowEditor,TkinterDnD.Tk):
-    APP_VERSION='v65'
+    APP_VERSION='v66'
 
     def __init__(self,path=None):
         super().__init__()
@@ -112,7 +112,6 @@ class App(AppExtras,TabEditor,WorkflowEditor,TkinterDnD.Tk):
         self.render()
         if self.settings['tray_on_close'] or self.settings['hide_while_running']:
             self.start_tray()
-        self.after(4000,self.check_update_later)
         if startup_errors:
             self.log.extend(startup_errors)
             self.status.configure(text='일부 보조 기능을 시작하지 못했습니다. 실행 기록을 확인하세요.')
@@ -213,7 +212,6 @@ class App(AppExtras,TabEditor,WorkflowEditor,TkinterDnD.Tk):
                  self.toggle_keep_learned,True,bool(self.project.get('keep_learned'))),
                 ('실행 기록 폴더 열기',self.open_run_folder,True,False),
                 ('설정…',self.settings_dialog,True,False),
-                ('새 버전 확인',lambda:self.check_update_later(True),True,False),
             ])
 
     def snapshot(self):

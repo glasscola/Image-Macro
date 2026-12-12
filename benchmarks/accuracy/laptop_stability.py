@@ -369,7 +369,7 @@ def section_repeat(src, home, n, trace=''):
 def section_ui(src, home):
     isolate(home)
     use_src(src)
-    import core, app, app_extras
+    import core, app
     import tkinter.messagebox as mb
     from pynput.keyboard import Key
     messages = []
@@ -626,19 +626,6 @@ def section_ui(src, home):
         out['dirty_kept'] = w.dirty
         core.save = real_save
         out['save_after_fix'] = w.save()
-        # update check without a connection, then with one
-        real = app_extras.RELEASES
-        app_extras.RELEASES = 'https://127.0.0.1:9/none'
-        messages.clear()
-        w.check_update_later(force=True)
-        yield from until(lambda: messages, 15)
-        out['offline_update_message'] = [m[2] for m in messages]
-        app_extras.RELEASES = real
-        messages.clear()
-        answers['yes'] = False
-        w.check_update_later(force=True)
-        yield from until(lambda: messages, 15)
-        out['online_update_message'] = [m[2] for m in messages]
         result['12_retry'] = out
 
     gen = script()
