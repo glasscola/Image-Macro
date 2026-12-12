@@ -4,7 +4,7 @@ from pathlib import Path
 import cv2
 from PIL import Image
 from imacro_flow import Workflow, Jump, validate_flow
-from automation_errors import CaptureError, PointerMoved, TargetUnavailable
+from automation_errors import CaptureError, PointerMoved, TargetUnavailable, WindowMissing
 from macro_tabs import tab_count, tab_steps, validate_tabs
 from contextlib import ExitStack, nullcontext
 from desktop import MOUSE_BUTTON_LABELS
@@ -20,7 +20,8 @@ def step(kind):
       roi=None, offset=[.5,.5], source='', seconds=1., count=10, x=0,y=0,
       x2=200,y2=200,key='enter', failure='stop', children=[], otherwise=[],
       events=[], watch='', watch_timing='during',watch_apply='action',watch_action='break',
-      image_mode='wait',image_action='click',button='left',clicks=1,interval=.1,text='',scroll=3)
+      image_mode='wait',image_action='click',button='left',clicks=1,interval=.1,text='',scroll=3,
+      color_match=True, window=None, window_scope=False)
 
 def encode_image(im):
     buf=io.BytesIO(); im.convert('RGB').save(buf,format='PNG')
@@ -89,6 +90,12 @@ def validate(p,ready=True,*,on_legacy_motion=None):
             if len(s['offset'])!=2: raise ValueError('클릭 위치 오류')
             for v in s['offset']: number(v,0,1)
             if s['image_mode'] not in ('wait','once') or s['image_action'] not in ('click','actions'):raise ValueError('이미지 동작 설정 오류')
+            if not isinstance(s.get('color_match',True),bool): raise ValueError('색 일치 설정 오류')
+            window=s.get('window')
+            if window is not None and (not isinstance(window,dict) or
+                                       not all(isinstance(window.get(k,''),str) for k in ('title','cls','exe'))):
+                raise ValueError('창 설정 오류')
+            if not isinstance(s.get('window_scope',False),bool): raise ValueError('창 설정 오류')
             if s['button'] not in MOUSE_BUTTON_LABELS:raise ValueError('마우스 버튼 오류')
             number(s['clicks'],1,100);number(s['interval'],0,60)
             if ready and s['kind'] in ('image','wait','find','condition') and s['enabled'] and s['image'] not in p['images']: raise ValueError(s['name']+': 이미지를 선택하세요.')
@@ -145,6 +152,18 @@ def expand_image_clicks(project):
 
 from recognition import match, search_regions, Model, recheck
 
+
+def scoped(s):
+    return s['roi'] is not None or bool(s.get('window_scope') and s.get('window'))
+
+
+def public_failure(status):
+    """What the release build tells the user. Internal recognition reasons
+    (color, glyph, candidate counts, similarity) stay out of the interface."""
+    if status=='capture_error':
+        return '화면을 읽을 수 없습니다'
+    return '이미지를 찾지 못했습니다'
+
 class Halt(Exception): pass
 class InputTargetChanged(Exception): pass
 class Flow(Exception):
@@ -191,7 +210,7 @@ class Runner(Workflow):
 
     def probe(self,s,image=None,*,shared_frame=None,diagnostic=True,budget=1,quick=False,
               checkpoint=None,runtime_capture=None):
-        roi=s['roi']
+        roi=self.area(s)
         desktop_rect=None
         if self.native_capture and (roi is None or shared_frame is not None):
             from desktop import bounds
@@ -234,7 +253,7 @@ class Runner(Workflow):
                         for x,y,w,h in (region['rect'] for region in regions)):
                     raise CaptureError('화면 배치 변경 중 · 캡처를 다시 확인합니다')
             key = (image or s['image'],tuple(origin),repr(regions),tuple(s['scales']),
-                   s['threshold'],tuple(s['offset']),budget,quick)
+                   s['threshold'],tuple(s['offset']),budget,quick,s.get('color_match',True))
             scope=tuple(roi) if roi else None
             banks=getattr(self.probe_cache,'banks',None)
             if banks is None:
@@ -250,14 +269,16 @@ class Runner(Workflow):
             r=results.get(key)
             if r is None:
                 r=search_regions(frame,template,regions,origin,s['scales'],source_dpi,
-                                 s['threshold'],s['offset'],cancel,budget=budget,quick=quick,fast=True)
+                                 s['threshold'],s['offset'],cancel,budget=budget,quick=quick,fast=True,
+                                 color=s.get('color_match',True))
                 if len(results)>=48:
                     results.pop(next(iter(results)))
                 results[key]=r.copy()
             else:
                 r=r.copy()
         else:
-            r=match(frame,template,s['threshold'],s['scales'],s['offset'],cancel)
+            r=match(frame,template,s['threshold'],s['scales'],s['offset'],cancel,
+                    color=s.get('color_match',True))
             if r['box'] and roi:
                 x,y,w,h=r['box']; px,py=r['point']
                 r.update(box=(x+roi[0],y+roi[1],w,h),point=(px+roi[0],py+roi[1]))
@@ -271,7 +292,7 @@ class Runner(Workflow):
         margin=8
         if self.native_capture:
             from desktop import bounds
-            bx,by,bw,bh = s['roi'] or bounds()
+            bx,by,bw,bh = self.area(s) or bounds()
             left,top = max(bx,x-margin),max(by,y-margin)
             right,bottom = min(bx+bw,x+w+margin),min(by+bh,y+h+margin)
             if right-left < w or bottom-top < h:
@@ -286,19 +307,32 @@ class Runner(Workflow):
                 frame = (self.runtime_capture.confirm(rect,self.capture)
                          if self.runtime_capture is not None else self.capture(rect))
         else:
-            frame = self.capture(s['roi'])
-            left,top = s['roi'][:2] if s['roi'] else (0,0)
+            area = self.area(s)
+            frame = self.capture(area)
+            left,top = area[:2] if area else (0,0)
         if not frame.getbbox():
             if s['kind']!='condition' and self.templates[s['image']].silhouette is not None:
                 return None
             raise CaptureError('화면 판정 불가: 검은 화면')
         local = dict(previous,box=(x-left,y-top,w,h))
         result=recheck(frame,self.templates[s['image']],local,s['threshold'],s['offset'],
-                       lambda:self.check(False))
+                       lambda:self.check(False),color=s.get('color_match',True))
         if not result['found']:
             return None
         px,py=result['point']
         return px+left,py+top
+
+    def area(self,s):
+        """Search rectangle: the remembered window when the step is limited to
+        it, otherwise the selected region (None means every monitor)."""
+        if s.get('window_scope') and s.get('window'):
+            from desktop import bounds
+            from window_scope import find_window
+            rect = find_window(s['window'], bounds())
+            if rect is None:
+                raise WindowMissing('대상 창을 기다리는 중입니다')
+            return rect
+        return s['roi']
 
     def check(self,monitor=True):
         if self.cancel.is_set(): raise Halt()
@@ -537,7 +571,7 @@ class Runner(Workflow):
         old=None
         previous=None
         recovered=[]
-        next_recovery=time.monotonic()+(.16 if s['roi'] is None else .32)
+        next_recovery=time.monotonic()+(.16 if not scoped(s) else .32)
         recovery_frame=None
         outage_started=None
         while True:
@@ -570,7 +604,7 @@ class Runner(Workflow):
                         frame = self.last_frame
                         if runtime_capture is None or frame is None or frame is not recovery_frame:
                             recovery_frame = frame
-                            shared = frame if s['roi'] is None else None
+                            shared = frame if not scoped(s) else None
                             worker=threading.Thread(target=self.start_image_recovery,
                                                     args=(s,recovery_stop,recovered,shared),
                                                     daemon=True,
@@ -594,7 +628,8 @@ class Runner(Workflow):
                     if outage_started is None:
                         outage_started=time.monotonic()
                         self.emit('log',f'{s["name"]} · 화면 읽기 중단 · {error}')
-                    self.report_wait(s['id'],int(time.monotonic()-outage_started),'capture_error',str(error))
+                    self.report_wait(s['id'],int(time.monotonic()-outage_started),
+                                     'target_unavailable' if isinstance(error,WindowMissing) else 'capture_error',str(error))
                     self.sleep(.10)
                     continue
                 if once or not s.get('wait_forever'):
@@ -607,7 +642,7 @@ class Runner(Workflow):
             checks+=1
             status=r.get('status')
             if once and status in ('ambiguous','insufficient','incomplete','capture_error'):
-                raise RuntimeError(r['reason'])
+                raise RuntimeError(public_failure(status))
             point=r['point']
             near=old is not None and point is not None and max(abs(a-b) for a,b in zip(point,old))<8
             hits=(hits+1 if near else 1) if r['found'] else 0
@@ -625,7 +660,7 @@ class Runner(Workflow):
             elapsed+=time.monotonic()-started-(self.paused_time-paused)
             if not retry_missing and not s.get('wait_forever') and elapsed>=s['timeout']:
                 if s['kind']=='wait' or status in ('ambiguous','insufficient','incomplete'):
-                    raise TimeoutError(r['reason'])
+                    raise TimeoutError(public_failure(status))
                 return dict(r,found=False)
 
     def locate_click(self,source,result,action,retry):
@@ -786,7 +821,7 @@ class Runner(Workflow):
                 budget=min(8,budget*2) if current['status']=='incomplete' else 1
                 self.report_wait(image['id'],0,current['status'],current['reason'])
                 if uncertain>=20 and not (self.continuous or image.get('repeat_while_visible')):
-                    raise RuntimeError(current['reason'])
+                    raise RuntimeError(public_failure(current['status']))
         self.emit('log',f'{image["name"]} · 사라짐 확인')
         return None
 
@@ -862,13 +897,11 @@ class Runner(Workflow):
                             self.execute_image_actions(s,r)
                         elif s['otherwise']:self.execute(s['otherwise'])
                         else:
-                            reason = r.get('reason','이미지 없음')
-                            if r.get('score'):
-                                reason += f' · 최고 유사도 {r["score"]:.3f} / 기준 {s["threshold"]:.3f}'
-                            scope = '모든 모니터' if s['roi'] is None else '지정 영역'
-                            raise TimeoutError(f'{reason} · {scope}')
+                            scope = ('모든 모니터' if not scoped(s) else
+                                     '대상 창' if s.get('window_scope') and s.get('window') else '지정 영역')
+                            raise TimeoutError(f'{public_failure(r.get("status"))} · {scope}')
                     elif k=='condition': self.execute(s['children'] if r['found'] else s['otherwise'])
-                    elif not r['found']: raise RuntimeError('이미지 없음 또는 후보가 여러 개입니다.')
+                    elif not r['found']: raise RuntimeError(public_failure(r.get('status')))
                 elif k=='click':
                     source=self.results.get(s['source'])
                     if not source or not source[1]['found']:

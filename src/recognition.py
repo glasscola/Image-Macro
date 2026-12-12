@@ -25,7 +25,7 @@ def _result(status, reason, best=None, second=0):
                 found=status == 'found', status=status, reason=reason, second=second)
 
 
-def _resolve(matches, incomplete):
+def _resolve_scored(matches, incomplete):
     if not matches:
         if incomplete:
             return _result('incomplete', '후보 검사 한도 도달')
@@ -43,6 +43,75 @@ def _resolve(matches, incomplete):
     if incomplete:
         return _result('incomplete', '후보 검사 한도 도달', best)
     return _result('found', '발견', best)
+
+
+import contextvars
+_COLOR = contextvars.ContextVar('color_scope', default=None)
+
+
+def _full_box(result, model):
+    x,y,w,h = result['box']
+    if result.get('method')=='silhouette' and model.silhouette is not None:
+        ref=model.silhouette; sx,sy=w/ref.width,h/ref.height
+        return (round(x-ref.x*sx),round(y-ref.y*sy),round(model.width*sx),round(model.height*sy))
+    return x,y,w,h
+
+
+def color_mismatch(pixels, model, box):
+    """Grayscale correlation and glyph silhouettes ignore hue: a green and a
+    teal button with the same label, or a purple and a gray icon, score alike.
+    Compare Lab chroma of the template and the matched area. Measured on the
+    offline benchmark: true matches <= 10.6 (pixel) / 9.3 (mean color),
+    wrong-colored matches >= 12.5 / 15.5."""
+    x,y,w,h = box
+    if w<4 or h<4 or x<0 or y<0 or y+h>pixels.shape[0] or x+w>pixels.shape[1]:
+        return False
+    patch = np.ascontiguousarray(pixels[y:y+h,x:x+w])
+    ref = model.variant(w,h)[0]
+    a = cv2.cvtColor(np.ascontiguousarray(ref),cv2.COLOR_RGB2LAB).astype(np.float32)[...,1:]
+    b = cv2.cvtColor(patch,cv2.COLOR_RGB2LAB).astype(np.float32)[...,1:]
+    pixel = float(np.abs(a-b).mean())
+    mean = float(np.abs(a.mean(axis=(0,1))-b.mean(axis=(0,1))).max())
+    return pixel > 11 and mean > 11
+
+
+def interior_agrees(pixels, model, box, minimum=.95):
+    """Independent check of a rescaled (pose) candidate on its inner 60 %.
+    The pose score covers the whole box, so a similar frame elsewhere in the
+    same UI can carry it. Measured: true rescaled matches >= .955 (one blurred
+    outlier), similar areas of the same window .883-.942."""
+    x,y,w,h = box
+    if w<10 or h<10 or x<0 or y<0 or y+h>pixels.shape[0] or x+w>pixels.shape[1]:
+        return True
+    mx,my = w//5,h//5
+    patch = cv2.cvtColor(np.ascontiguousarray(pixels[y:y+h,x:x+w]),cv2.COLOR_RGB2GRAY).astype(np.float32)
+    ref = model.variant(w,h)[1].astype(np.float32)
+    a = cv2.GaussianBlur(patch[my:h-my,mx:w-mx],(0,0),1)
+    b = cv2.GaussianBlur(ref[my:h-my,mx:w-mx],(0,0),1)
+    if b.std() < 3:
+        return True
+    return float(cv2.matchTemplate(a,b,cv2.TM_CCOEFF_NORMED)[0,0]) >= minimum
+
+
+def _close_rival(best, others, margin=.025):
+    x,y,w,h = best['box']
+    for other in others:
+        a,b,c,d = other['box']
+        apart = abs(a+c/2-x-w/2) > min(w,c)/2 or abs(b+d/2-y-h/2) > min(h,d)/2
+        if apart and other['score'] >= best['score']-margin:
+            return True
+    return False
+
+
+def _resolve(matches, incomplete):
+    scope = _COLOR.get()
+    if scope is not None and matches:
+        pixels, model = scope
+        kept = [m for m in matches if not color_mismatch(pixels, model, _full_box(m, model))]
+        if len(kept) < len(matches) and not kept:
+            return _result('not_found', '모양은 같지만 색이 다름')
+        matches = kept
+    return _resolve_scored(matches, incomplete)
 
 
 DEFAULT_SCALES = (.8,.9,1.,1.1,1.2)
@@ -215,8 +284,15 @@ def _scan(frame, model, threshold, scales, offset, check, recovery=True, adaptiv
 
 
 def match(frame, template, threshold=.9, scales=(1.,), offset=(.5,.5), check=None,
-          *, recovery=True, adaptive=None, budget=1):
+          *, recovery=True, adaptive=None, budget=1, color=None):
     model = template if isinstance(template, Model) else Model(template)
+    if color is not None:
+        token = _COLOR.set((rgb(frame), model) if color else None)
+        try:
+            return match(frame, model, threshold, scales, offset, check, recovery=recovery,
+                         adaptive=adaptive, budget=budget)
+        finally:
+            _COLOR.reset(token)
     scales = tuple(scales)
     if adaptive is None:
         adaptive = tuple(sorted(set(scales))) == DEFAULT_SCALES
@@ -255,7 +331,7 @@ def match(frame, template, threshold=.9, scales=(1.,), offset=(.5,.5), check=Non
 
 
 def search_regions(frame, template, regions, origin, configured, source_dpi,
-                   threshold, offset, check=None, *, budget=1, quick=False, fast=False):
+                   threshold, offset, check=None, *, budget=1, quick=False, fast=False, color=True):
     if not regions:
         raise RuntimeError('검색 가능한 모니터 없음')
     model = template if isinstance(template, Model) else Model(template)
@@ -287,6 +363,31 @@ def search_regions(frame, template, regions, origin, configured, source_dpi,
                 full_pixels = rgb(frame)
             pixels = full_pixels
         for region,box,scales in prepared:
+            l,t,r_,b_=box
+            if full_pixels is None:
+                full_pixels = rgb(frame)
+            scope_pixels = (full_pixels[t:b_,l:r_] if full_pixels is not None and 0<=l<r_<=frame.width and 0<=t<b_<=frame.height
+                            else rgb(crop_for(box)))
+            token=_COLOR.set((scope_pixels, model) if color else None)
+            try:
+                r = examine_region(recovery, region, box, scales, pixels)
+            finally:
+                _COLOR.reset(token)
+            r['monitor'] = region['device']
+            if r['box']:
+                x,y,_,_ = region['rect']
+                a,b,w,h = r['box']
+                px,py = r['point']
+                r.update(box=(x+a,y+b,w,h),point=(x+px,y+py))
+            if r['status'] == 'ambiguous':
+                return r
+            (found if r['found'] else failures).append(r)
+        limited = any(r['status']=='incomplete' for r in failures)
+        if found:
+            return _resolve(found,limited)
+        return next((r for r in failures if r['status']=='incomplete'),failures[0])
+
+    def examine_region(recovery, region, box, scales, pixels):
             if pixels is not None:
                 l,t,r,b=box
                 view=pixels[t:b,l:r] if 0<=l<r<=frame.width and 0<=t<b<=frame.height else rgb(crop_for(box))
@@ -333,19 +434,7 @@ def search_regions(frame, template, regions, origin, configured, source_dpi,
                 if r['found'] and r.get('method')!='silhouette':
                     if contradicts_silhouette(crop,model,r['box']):
                         r = _result('not_found','글자 안쪽 모양이 다름')
-            r['monitor'] = region['device']
-            if r['box']:
-                x,y,_,_ = region['rect']
-                a,b,w,h = r['box']
-                px,py = r['point']
-                r.update(box=(x+a,y+b,w,h),point=(x+px,y+py))
-            if r['status'] == 'ambiguous':
-                return r
-            (found if r['found'] else failures).append(r)
-        limited = any(r['status']=='incomplete' for r in failures)
-        if found:
-            return _resolve(found,limited)
-        return next((r for r in failures if r['status']=='incomplete'),failures[0])
+            return r
 
     has_silhouette=model.silhouette is not None
     if 1. in configured and not model.flat and (fast or max(model.width,model.height)<=80):
@@ -379,17 +468,26 @@ def search_regions(frame, template, regions, origin, configured, source_dpi,
     if fast and quick and len(prepared)>1 and not model.flat and 1. in configured:
         return _result('incomplete','원본 크기 검색 완료 · 다른 크기 계속 확인 중')
     if fast and min(model.width,model.height)>=24 and (min(model.width,model.height)>=160 or len(prepared)==1):
-        pose=[]
+        pose,doubtful=[],[]
         for region,box,_ in prepared:
             x,y,_,_=region['rect']
             for hit in pose_candidates(crop_for(box),model,threshold,offset,check or (lambda:None)):
                 if contradicts_silhouette(crop_for(box),model,hit['box']):
                     continue
+                if color and color_mismatch(rgb(crop_for(box)),model,hit['box']):
+                    continue
                 a,b,w,h=hit['box']
                 px,py=hit['point']
-                pose.append(dict(hit,box=(a+x,b+y,w,h),point=(px+x,py+y),monitor=region['device'],method='pose'))
+                moved=dict(hit,box=(a+x,b+y,w,h),point=(px+x,py+y),monitor=region['device'],method='pose')
+                # A candidate whose interior disagrees cannot be chosen, but it
+                # still competes: dropping it must not turn a close call into a
+                # confident click on the other candidate.
+                (pose if interior_agrees(rgb(crop_for(box)),model,hit['box']) else doubtful).append(moved)
         if pose:
-            return _resolve(pose,False)
+            result=_resolve(pose,False)
+            if result['found'] and _close_rival(result,doubtful):
+                return _result('ambiguous','후보 여러 개',result,result['score'])
+            return result
         if quick and min(model.width,model.height)>=160:
             return _result('incomplete','빠른 검색 완료 · 새 화면 확인 중')
     result=examine(False)
@@ -418,7 +516,18 @@ def search_regions(frame, template, regions, origin, configured, source_dpi,
     return examine(True)
 
 
-def recheck(frame, model, previous, threshold, offset, check=None):
+def recheck(frame, model, previous, threshold, offset, check=None, *, color=True):
+    """Only search nearby pixels at the previously measured size."""
+    result = _recheck(frame, model, previous, threshold, offset, check)
+    if color and result['found'] and result['box']:
+        x,y,w,h = _full_box(result, model)
+        if color_mismatch(rgb(frame), model, (x,y,w,h)):
+            # Same place, same shape, another color: e.g. a button turned gray.
+            return _result('not_found','모양은 같지만 색이 다름')
+    return result
+
+
+def _recheck(frame, model, previous, threshold, offset, check=None):
     """Only search nearby pixels at the previously measured size."""
     x,y,w,h = previous['box']
     _,_,old_w,old_h = previous['box']
@@ -439,6 +548,9 @@ def recheck(frame, model, previous, threshold, offset, check=None):
         if model.silhouette is not None and hits:
             pixels = rgb(frame)
             hits = [hit for hit in hits if not contradicts_silhouette(pixels,model,hit['box'])]
+        if hits:
+            pixels = rgb(frame)
+            hits = [hit for hit in hits if interior_agrees(pixels,model,hit['box'])]
         return _resolve(hits,False)
     if previous.get('method') in ('exact_rgb','scaled_rgb'):
         reference=model.pixels
@@ -480,3 +592,4 @@ def recheck(frame, model, previous, threshold, offset, check=None):
         point = a+min(w-1,round(w*offset[0])), b+min(h-1,round(h*offset[1]))
         return _result('found','발견',dict(score=score, box=(a,b,w,h),point=point,scale=previous['scale']))
     return _result('not_found','최근 화면에서 대상이 이동하거나 사라짐')
+

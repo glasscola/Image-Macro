@@ -70,13 +70,45 @@ def contradicts_silhouette(pixels, model, box):
     if not .84 <= sx/sy <= 1.18:
         return False
     observed = _normalize(ink[top:top+height,left:left+width],reference.mask.shape[1])
+    # Holes close up when small or re-rendered text is antialiased. Only
+    # trust a hole count when the glyphs are tall enough to keep counters open.
     if _holes(observed) != reference.holes:
         return True
+    # Re-rendered text (DPI change, blur, compression) shifts strokes by a
+    # pixel or two. Judge each character on strokes explained within that
+    # distance, as verify_silhouette does, instead of raw overlap.
+    radius = 2 if height<40 else 1
+    kernel = np.ones((radius*2+1,radius*2+1),np.uint8)
+    near_ref = cv2.dilate(reference.mask.astype(np.uint8),kernel).astype(bool)
+    near_obs = cv2.dilate(observed.astype(np.uint8),kernel).astype(bool)
     for start,end in reference.segments:
         expected, actual = reference.mask[:,start:end], observed[:,start:end]
-        if np.count_nonzero(expected & actual)<.58*np.count_nonzero(expected | actual):
+        either = np.count_nonzero(expected | actual)
+        explained = np.count_nonzero((actual & near_ref[:,start:end]) | (expected & near_obs[:,start:end]))
+        if explained < .80*either:
             return True
     return False
+
+
+def _rescaled_glyphs(observed, reference):
+    """Share of ink explained within 2 px, or None when the hole count differs."""
+    if _holes(observed) != reference.holes:
+        return None
+    kernel = np.ones((5,5),np.uint8)
+    normalized = reference.mask
+    near_reference = cv2.dilate(normalized.astype(np.uint8),kernel).astype(bool)
+    near_observed = cv2.dilate(observed.astype(np.uint8),kernel).astype(bool)
+    union = np.count_nonzero(observed | normalized)
+    if not union:
+        return None
+    explained = (observed & near_reference) | (normalized & near_observed)
+    either = observed | normalized
+    # Each character must also be explained on its own. A single replaced
+    # letter (READY/READV) scores .745-.765 here; resized copies score >= .97.
+    for start,end in reference.segments:
+        if np.count_nonzero(explained[:,start:end]) < .78*np.count_nonzero(either[:,start:end]):
+            return None
+    return np.count_nonzero(explained)/union
 
 
 def verify_silhouette(pixels, reference, threshold, minimum, maximum):
@@ -95,6 +127,18 @@ def verify_silhouette(pixels, reference, threshold, minimum, maximum):
     union = np.count_nonzero(either)
     raw = overlap/union if union else 0.
     small_text = reference.height<=48 and reference.width>1.65*reference.height and h<=32
+    if abs(sy-1) > .04 and len(reference.segments) >= 2:
+        # Text re-rendered at another DPI is not a resized copy: hinting moves
+        # strokes by 1-2 source pixels. Measured on rendered labels: the same
+        # word scores >= .665 (5th percentile .778) on strokes explained within
+        # 2 px, a different word of the same length <= .653. Hole counts,
+        # every character, and the frame color (checked by the caller) must
+        # still agree. A single shape (an icon) is not text: two different
+        # icons can share an outline. Known limit: one changed jamo in Hangul
+        # (저장/저잠) re-rendered at another size is not separable here.
+        rescaled = _rescaled_glyphs(observed, reference)
+        if rescaled is not None and rescaled >= max(.72, threshold-.18):
+            return rescaled,x,y,w,h
     if raw < (.57 if small_text else .74):
         return None
     # Downsampling can move antialiased edges by a pixel. Only tolerate

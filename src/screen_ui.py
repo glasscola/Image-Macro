@@ -281,6 +281,14 @@ def select_screen(app, mode, callback):
                 if min(x1-x0,y1-y0)<4:
                     return
                 result = (frame.crop((x0,y0,x1,y1)),(x0+x,y0+y,x1-x0,y1-y0))
+                try:
+                    from window_scope import window_at
+                    window = window_at(x+(x0+x1)//2, y+(y0+y1)//2)
+                except Exception:
+                    window = None
+                # The capture dialog checks the new image against this screen.
+                app.last_selection = dict(frame=frame, origin=(x,y), displays=displays,
+                                          rect=result[1], window=window)
                 overlay.destroy()
                 app.deiconify()
                 callback(*result)

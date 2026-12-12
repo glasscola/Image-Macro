@@ -34,7 +34,7 @@ from macro_tabs import MAX_TABS, tab_count, tab_name, tab_project, tab_steps
 from parallel_run import ParallelRun
 from tab_editor import TabEditor
 
-APP_TITLE='Image Macro v59'
+APP_TITLE='Image Macro v60'
 BG='#f0f4f9'
 WHITE='#ffffff'
 INK='#14253b'
@@ -851,7 +851,7 @@ class App(TabEditor,WorkflowEditor,TkinterDnD.Tk):
         self.project['images'][uid]=info
         return uid
 
-    def add_image(self,image,name='화면 대상',roi=None,at=None,replace=None):
+    def add_image(self,image,name='화면 대상',roi=None,at=None,replace=None,window=None,window_scope=False):
         if not self.editable():
             return
         try:
@@ -859,15 +859,49 @@ class App(TabEditor,WorkflowEditor,TkinterDnD.Tk):
                 raise ValueError('이미지는 가로·세로 4~8,000픽셀이어야 합니다.')
             self.snapshot()
             uid=self.asset(image,name,roi)
+            scope=dict(window=window,window_scope=bool(window and window_scope))
             if replace:
                 replace['image']=uid
+                replace.update(scope)
                 self.render()
             else:
                 s=core.step('image')
-                s.update(image=uid,image_action='actions',wait_forever=True)
+                s.update(image=uid,image_action='actions',wait_forever=True,**scope)
                 self.insert(s,at,snapshot=False)
         except Exception as e:
             messagebox.showerror('이미지 추가',str(e),parent=self)
+
+    def check_new_capture(self,dialog,advice,limit,selection,image,window):
+        """Search the capture-time screen for other places like the new image."""
+        import threading
+        from capture_check import advice as advice_text, check_capture
+        from window_scope import find_window, label as window_label
+        outcome={}
+        def work():
+            try:
+                rect=find_window(window,desktop.bounds()) if window else None
+                regions=[dict(rect=tuple(m['rect']),dpi=m['dpi'],device=m['device'])
+                         for m in selection['displays']]
+                outcome['result']=check_capture(selection['frame'],selection['origin'],regions,
+                                                selection['rect'],image,window_rect=rect)
+            except Exception:
+                outcome['result']=None
+        worker=threading.Thread(target=work,daemon=True,name='Image Macro capture check')
+        worker.start()
+        def show():
+            if not dialog.winfo_exists():
+                return
+            if worker.is_alive():
+                dialog.after(80,show)
+                return
+            result=outcome.get('result')
+            if result is None:
+                advice.configure(text='')
+                return
+            if result['elsewhere'] and result['in_window'] is False:
+                limit.set(True)
+            advice.configure(text=advice_text(result,window_label(window)))
+        dialog.after(80,show)
 
     def capture_target(self,at=None,replace=None):
         if self.editable():
@@ -890,11 +924,25 @@ class App(TabEditor,WorkflowEditor,TkinterDnD.Tk):
         if min(width,height)<24:
             detail+='\n작은 대상입니다. 구별되는 테두리나 글자도 함께 선택하면 도움이 됩니다.'
         tk.Label(dialog,text=detail,bg=WHITE,fg=INK,padx=16,pady=4,justify='left').pack(anchor='w')
+        selection=getattr(self,'last_selection',None)
+        if selection is None or tuple(selection['rect'])!=tuple(roi):
+            selection=None
+        window=selection['window'] if selection else None
+        from window_scope import label as window_label
+        limit=tk.BooleanVar(dialog,value=False)
+        if window:
+            tk.Checkbutton(dialog,text=f'‘{window_label(window)}’ 창 안에서만 찾기',variable=limit,
+                           bg=WHITE,fg=INK,activebackground=WHITE,padx=12,anchor='w').pack(anchor='w')
+        advice=tk.Label(dialog,text='이 화면에서 비슷한 곳을 확인하는 중…' if selection else '',
+                        bg=WHITE,fg=INK,padx=16,pady=4,justify='left',wraplength=420)
+        advice.pack(anchor='w')
+        if selection:
+            self.check_new_capture(dialog,advice,limit,selection,image,window)
         controls=tk.Frame(dialog,bg=WHITE,padx=16,pady=12)
         controls.pack(fill='x')
         def confirm():
             dialog.destroy()
-            self.add_image(image,roi=roi,at=at,replace=replace)
+            self.add_image(image,roi=roi,at=at,replace=replace,window=window,window_scope=limit.get())
         self.button(controls,'이 이미지 사용',confirm,True).pack(side='right')
         self.button(controls,'취소',dialog.destroy).pack(side='right',padx=6)
         dialog.bind('<Escape>',lambda _:dialog.destroy())
@@ -1250,10 +1298,18 @@ class App(TabEditor,WorkflowEditor,TkinterDnD.Tk):
             self.button(box,label,lambda:(win.destroy(),fn())).pack(fill='x',pady=4)
         action(f'일치 기준  ·  {s["threshold"]:g}',lambda:self.edit_number(s,'threshold','일치 기준',.01,1.))
         action(f'연속 확인  ·  {s["stable"]}회',lambda:self.edit_number(s,'stable','연속 확인 횟수',1,100,True))
+        color=s.get('color_match',True)
+        action(f'색까지 일치  ·  {"켜짐" if color else "꺼짐 (모양만 확인)"}',
+               lambda:self.change(s,color_match=not color))
         action('검색할 범위를 화면에서 선택',lambda:select_screen(self,'image',
-               lambda im,roi:self.change(s,roi=list(roi),scope_explicit=True)))
-        if s['roi']:
-            action('모든 모니터에서 찾기',lambda:self.change(s,roi=None))
+               lambda im,roi:self.change(s,roi=list(roi),scope_explicit=True,window_scope=False)))
+        if s['roi'] or s.get('window_scope'):
+            action('모든 모니터에서 찾기',lambda:self.change(s,roi=None,window_scope=False))
+        if s.get('window'):
+            from window_scope import label as window_label
+            inside=bool(s.get('window_scope'))
+            action(f'‘{window_label(s["window"])}’ 창 안에서만 찾기  ·  {"켜짐" if inside else "꺼짐"}',
+                   lambda:self.change(s,window_scope=not inside))
         if s['kind'] in ('image','wait'):
             wait = ('한 번 확인' if s['image_mode']=='once' else
                     '계속 기다림' if s['wait_forever'] else f'최대 {s["timeout"]:g}초')
@@ -1571,18 +1627,18 @@ class App(TabEditor,WorkflowEditor,TkinterDnD.Tk):
                     self.after_idle(lambda w=row[0]:self.reveal_widget(w) if w.winfo_exists() else None)
         elif kind=='waiting':
             uid,seconds,status,reason=value
-            labels={'capture_error':'화면 읽기 재시도','incomplete':'후보 확인 중','moved':'대상 위치 다시 확인',
-                    'ambiguous':'후보 여러 곳','insufficient':'구별할 특징 부족','disappearing':'사라짐 확인 중','rearm':'첫 이미지가 사라지길 기다리는 중',
-                    'target_unavailable':'대상 창 기다리는 중'}
-            label=labels.get(status,'이미지 기다리는 중')
+            # Only the step's progress is shown; recognition reasons stay internal.
+            labels={'rearm':'첫 이미지가 사라지길 기다리는 중','target_unavailable':'대상 창 기다리는 중',
+                    'disappearing':'사라짐 확인 중'}
+            label=labels.get(status,'이미지 찾는 중')
             detail=f'{label} · {seconds}초'
             self.set_state(uid,'running',detail)
             name=self.caption(self.locate(uid)[2])[0]
             text=f'{self.cycle_caption}{self.stage_numbers[uid]}단계 · {name} · {detail}'
             if self.last_wait_state!=(uid,status):
                 self.last_wait_state=(uid,status)
-                self.event('log',f'{self.cycle_caption}{self.stage_numbers[uid]}단계 · {name} · {label} · {reason}')
-            self.status.configure(text=text if status=='not_found' else f'{text} · {reason}')
+                self.event('log',f'{self.cycle_caption}{self.stage_numbers[uid]}단계 · {name} · {label}')
+            self.status.configure(text=text)
         elif kind=='workflow_iteration':
             n,total=value
             self.cycle_caption=f'전체 {n}/{total}회 · ' if total else f'전체 {n}회차 · '
@@ -1705,7 +1761,8 @@ class App(TabEditor,WorkflowEditor,TkinterDnD.Tk):
         shown=tk.Label(win,image=photo)
         shown.photo=photo
         shown.pack()
-        tk.Label(win,text=result.get('reason','화면 캡처'),padx=12,pady=8).pack()
+        caption='노란 상자가 찾은 위치입니다.' if result.get('found') else '이 화면에서는 대상을 찾지 못했습니다.'
+        tk.Label(win,text=caption,padx=12,pady=8).pack()
 
     def show_log(self):
         win=tk.Toplevel(self)
