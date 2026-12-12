@@ -7,6 +7,7 @@ from recognition_verify import verify
 from recognition_pose import pose_candidates
 from recognition_outline import outline_candidates
 from recognition_silhouette import contradicts_silhouette, silhouette_candidates, verify_silhouette
+from recognition_text import text_candidates
 from recognition_multiscale import (background,color_boxes,compare_glyphs,glyphs,
                                     exact_anchors,glyph_candidates,proportional,quick_scaled_candidates,small_anchor_candidates,
                                     small_size_candidates,text_variants,tiny_pixels,tiny_size_candidates,verify_text,wide_candidates)
@@ -47,6 +48,31 @@ def _resolve_scored(matches, incomplete):
 
 import contextvars
 _COLOR = contextvars.ContextVar('color_scope', default=None)
+
+
+_FRAMES = contextvars.ContextVar('frame_cache', default=None)
+
+
+def _pixels(frame):
+    """RGB array of a frame, converted once per search_regions call."""
+    cache = _FRAMES.get()
+    if cache is None or isinstance(frame, np.ndarray):
+        return frame if isinstance(frame, np.ndarray) else rgb(frame)
+    hit = cache.get(('rgb', id(frame)))
+    if hit is None:
+        hit = cache[('rgb', id(frame))] = (frame, rgb(frame))
+    return hit[1]
+
+
+def _screen(frame):
+    """Screen (gray, coarse and gradient maps) shared by every stage of one search."""
+    cache = _FRAMES.get()
+    if cache is None:
+        return Screen(frame)
+    hit = cache.get(('screen', id(frame)))
+    if hit is None:
+        hit = cache[('screen', id(frame))] = (frame, Screen(_pixels(frame)))
+    return hit[1]
 
 
 def _full_box(result, model):
@@ -177,15 +203,17 @@ def independent_scan(screen,model,threshold,offset,check, *, wide=False):
     return _result('not_found','추가 후보 없음')
 
 
-def _scan(frame, model, threshold, scales, offset, check, recovery=True, adaptive=False, budget=1):
+def _scan(frame, model, threshold, scales, offset, check, recovery=True, adaptive=False, budget=1, repeat=True):
+    """repeat=False: search_regions already ran the tiny, glyph, outline and
+    broad stages on this same crop and they found nothing; skip them."""
     if model.flat:
-        boxes,uniform=color_boxes(rgb(frame),model.pixels[0,0],max(1,round((1-threshold)*85)))
+        boxes,uniform=color_boxes(_pixels(frame),model.pixels[0,0],max(1,round((1-threshold)*85)))
         if uniform:
             return _result('insufficient','화면 전체가 같은 색이라 위치를 구분할 수 없음')
         items=[(1.,int(x),int(y),int(w),int(h)) for x,y,w,h,count in boxes
                if count>=.96*w*h and proportional(w,h,model,scales,adaptive)]
         return _resolve(pose_matches(items,model,offset),False)
-    screen = Screen(frame)
+    screen = _screen(frame)
     sizes = {}
     for scale in scales:
         w,h = max(4,round(model.width*scale)),max(4,round(model.height*scale))
@@ -241,12 +269,12 @@ def _scan(frame, model, threshold, scales, offset, check, recovery=True, adaptiv
             result=_resolve(pose_matches(strong,model,offset),positions[1])
     if result['status'] in ('found','ambiguous') or not recovery:
         return result
-    if min(model.width,model.height)<12:
+    if repeat and min(model.width,model.height)<12:
         tiny=tiny_size_candidates(screen,model,check,scales,adaptive)
         r=_resolve(pose_matches(tiny,model,offset,'tiny_rgb'),False)
         if r['status'] in ('found','ambiguous'):
             return r
-    if adaptive:
+    if adaptive and repeat:
         result=independent_scan(screen,model,threshold,offset,check)
         if result['status'] in ('found','ambiguous'):
             return result
@@ -263,12 +291,12 @@ def _scan(frame, model, threshold, scales, offset, check, recovery=True, adaptiv
     result = _resolve(enlarged,extra_limited)
     if result['status'] in ('found','ambiguous'):
         return result
-    if adaptive:
+    if adaptive and repeat:
         result=_outline_scan(screen,model,threshold,offset,check,budget)
         if result['status'] in ('found','ambiguous'):
             return result
         extra_limited |= result['status']=='incomplete'
-    if adaptive:
+    if adaptive and repeat:
         result=independent_scan(screen,model,threshold,offset,check,wide=True)
         if result['status'] in ('found','ambiguous'):
             return result
@@ -287,7 +315,7 @@ def match(frame, template, threshold=.9, scales=(1.,), offset=(.5,.5), check=Non
           *, recovery=True, adaptive=None, budget=1, color=None):
     model = template if isinstance(template, Model) else Model(template)
     if color is not None:
-        token = _COLOR.set((rgb(frame), model) if color else None)
+        token = _COLOR.set((_pixels(frame), model) if color else None)
         try:
             return match(frame, model, threshold, scales, offset, check, recovery=recovery,
                          adaptive=adaptive, budget=budget)
@@ -298,7 +326,7 @@ def match(frame, template, threshold=.9, scales=(1.,), offset=(.5,.5), check=Non
         adaptive = tuple(sorted(set(scales))) == DEFAULT_SCALES
     check=check or (lambda:None)
     if recovery=='tiny':
-        items=tiny_size_candidates(Screen(frame),model,check,scales,adaptive)
+        items=tiny_size_candidates(_screen(frame),model,check,scales,adaptive)
         return _resolve(pose_matches(items,model,offset,'tiny_rgb'),False)
     if recovery=='anchors':
         found,limited=exact_anchors(frame,model,check,budget)
@@ -308,33 +336,49 @@ def match(frame, template, threshold=.9, scales=(1.,), offset=(.5,.5), check=Non
             return _result('not_found','검색 영역이 작음')
         if adaptive:
             scales=tuple(dict.fromkeys((1.25,.8,.5,.625,*scales,.67,.75,1.5)))
-        items,limited=quick_scaled_candidates(Screen(frame),model,scales,threshold,check)
+        items,limited=quick_scaled_candidates(_screen(frame),model,scales,threshold,check)
         return _resolve(pose_matches(items,model,offset),limited)
     if recovery in ('small','wide'):
         if not adaptive or model.flat:
             return _result('not_found','추가 후보 없음')
-        screen=Screen(frame)
+        screen=_screen(frame)
         items=(small_size_candidates(screen,model,threshold,check) if recovery=='small'
                else wide_candidates(screen,model,threshold,check))
         return _resolve(pose_matches(items,model,offset),False)
     if recovery=='glyph':
-        return (independent_scan(Screen(frame),model,threshold,offset,check)
+        return (independent_scan(_screen(frame),model,threshold,offset,check)
                 if adaptive and not model.flat else _result('not_found','추가 후보 없음'))
     if recovery=='outline':
-        return (_outline_scan(Screen(frame),model,threshold,offset,check,budget)
+        return (_outline_scan(_screen(frame),model,threshold,offset,check,budget)
                 if adaptive and not model.flat else _result('not_found','보완 후보 없음'))
+    if recovery=='final':
+        return _scan(frame,model,threshold,scales,offset,check,True,adaptive,budget,repeat=False)
     if recovery=='silhouette' or (recovery is True and model.silhouette is not None):
-        shape = silhouette_scan(rgb(frame),model,threshold,scales,offset,check,adaptive)
+        shape = silhouette_scan(_pixels(frame),model,threshold,scales,offset,check,adaptive)
         if recovery=='silhouette' or shape['status'] in ('found','ambiguous'):
             return shape
     return _scan(frame,model,threshold,scales,offset,check,recovery,adaptive,budget)
 
 
 def search_regions(frame, template, regions, origin, configured, source_dpi,
-                   threshold, offset, check=None, *, budget=1, quick=False, fast=False, color=True):
+                   threshold, offset, check=None, *, budget=1, quick=False, fast=False, color=True,
+                   heavy=True):
+    """heavy=False stops before the last rescue pass, the most expensive one;
+    the polling loop runs that pass only every few seconds."""
     if not regions:
         raise RuntimeError('검색 가능한 모니터 없음')
     model = template if isinstance(template, Model) else Model(template)
+    token = _FRAMES.set({})
+    try:
+        return _search_regions(frame, model, regions, origin, configured, source_dpi, threshold, offset,
+                               check, budget=budget, quick=quick, fast=fast, color=color, heavy=heavy)
+    finally:
+        _FRAMES.reset(token)
+
+
+def _search_regions(frame, model, regions, origin, configured, source_dpi,
+                    threshold, offset, check=None, *, budget=1, quick=False, fast=False, color=True,
+                    heavy=True):
     configured = tuple(configured)
     adaptive = tuple(sorted(set(configured))) == DEFAULT_SCALES
     prepared = []
@@ -357,17 +401,17 @@ def search_regions(frame, template, regions, origin, configured, source_dpi,
         found, failures = [], []
         pixels = None
         array_search = recovery in ('silhouette','fast_anchors','small_anchors','button_scale',
-                                    'scaled_anchors','quick_scaled')
+                                    'scaled_anchors','quick_scaled','text')
         if array_search:
             if full_pixels is None:
-                full_pixels = rgb(frame)
+                full_pixels = _pixels(frame)
             pixels = full_pixels
         for region,box,scales in prepared:
             l,t,r_,b_=box
             if full_pixels is None:
-                full_pixels = rgb(frame)
+                full_pixels = _pixels(frame)
             scope_pixels = (full_pixels[t:b_,l:r_] if full_pixels is not None and 0<=l<r_<=frame.width and 0<=t<b_<=frame.height
-                            else rgb(crop_for(box)))
+                            else _pixels(crop_for(box)))
             token=_COLOR.set((scope_pixels, model) if color else None)
             try:
                 r = examine_region(recovery, region, box, scales, pixels)
@@ -390,10 +434,10 @@ def search_regions(frame, template, regions, origin, configured, source_dpi,
     def examine_region(recovery, region, box, scales, pixels):
             if pixels is not None:
                 l,t,r,b=box
-                view=pixels[t:b,l:r] if 0<=l<r<=frame.width and 0<=t<b<=frame.height else rgb(crop_for(box))
+                view=pixels[t:b,l:r] if 0<=l<r<=frame.width and 0<=t<b<=frame.height else _pixels(crop_for(box))
                 if recovery=='quick_scaled':
                     ordered = tuple(dict.fromkeys((1.25,.8,.5,.625,*scales,.67,.75,1.5))) if adaptive else scales
-                    items,limited=quick_scaled_candidates(Screen(view),model,ordered,threshold,check or (lambda:None))
+                    items,limited=quick_scaled_candidates(_screen(view),model,ordered,threshold,check or (lambda:None))
                     r=_resolve(pose_matches(items,model,offset),limited)
                     if r['found'] and contradicts_silhouette(view,model,r['box']):
                         r=_result('not_found','글자 안쪽 모양이 다름')
@@ -422,6 +466,9 @@ def search_regions(frame, template, regions, origin, configured, source_dpi,
                     items,limited=small_anchor_candidates(view,model,sorted(s for s in common if .2<=s<=4),
                                                            check or (lambda:None),budget)
                     r=_resolve(pose_matches(items,model,offset,'scaled_rgb'),limited)
+                elif recovery=='text':
+                    items=text_candidates(view,model,scales,color_mismatch,check or (lambda:None))
+                    r=_resolve(pose_matches(items,model,offset,'text'),False)
                 elif recovery=='fast_anchors':
                     candidates,limited=exact_anchors(view,model,check or (lambda:None),budget,
                                                       maximum=8000,candidate_limit=24)
@@ -474,7 +521,7 @@ def search_regions(frame, template, regions, origin, configured, source_dpi,
             for hit in pose_candidates(crop_for(box),model,threshold,offset,check or (lambda:None)):
                 if contradicts_silhouette(crop_for(box),model,hit['box']):
                     continue
-                if color and color_mismatch(rgb(crop_for(box)),model,hit['box']):
+                if color and color_mismatch(_pixels(crop_for(box)),model,hit['box']):
                     continue
                 a,b,w,h=hit['box']
                 px,py=hit['point']
@@ -482,7 +529,7 @@ def search_regions(frame, template, regions, origin, configured, source_dpi,
                 # A candidate whose interior disagrees cannot be chosen, but it
                 # still competes: dropping it must not turn a close call into a
                 # confident click on the other candidate.
-                (pose if interior_agrees(rgb(crop_for(box)),model,hit['box']) else doubtful).append(moved)
+                (pose if interior_agrees(_pixels(crop_for(box)),model,hit['box']) else doubtful).append(moved)
         if pose:
             result=_resolve(pose,False)
             if result['found'] and _close_rival(result,doubtful):
@@ -501,6 +548,11 @@ def search_regions(frame, template, regions, origin, configured, source_dpi,
     outline=examine('outline')
     if outline['status'] in ('found','ambiguous'):
         return outline
+    if not model.flat:
+        # Labels drawn again at another DPI: confirmed by reading the text.
+        text=examine('text')
+        if text['status'] in ('found','ambiguous'):
+            return text
     if not quick and not model.flat and min(model.width,model.height)<12:
         tiny=examine('tiny')
         if tiny['status'] in ('found','ambiguous'):
@@ -513,7 +565,15 @@ def search_regions(frame, template, regions, origin, configured, source_dpi,
         # Keep the first polling pass short. A later full pass checks
         # additional size presets and orientation candidates.
         return _result('incomplete','기본 후보 확인 · 정밀 검색 대기')
-    return examine(True)
+    if not heavy:
+        return _result('incomplete','정밀 검색 일부 완료 · 마지막 확인 대기')
+    # The stages above already covered silhouette, tiny, glyph, outline and
+    # broad sizes on these crops; the last pass adds only what they did not.
+    final=examine('final')
+    if (final['status']=='not_found' and final['reason']=='일치하는 이미지 없음'
+            and outline['status']=='incomplete'):
+        return _result('incomplete','후보 검사 한도 도달')
+    return final
 
 
 def recheck(frame, model, previous, threshold, offset, check=None, *, color=True):
@@ -552,6 +612,11 @@ def _recheck(frame, model, previous, threshold, offset, check=None):
             pixels = rgb(frame)
             hits = [hit for hit in hits if interior_agrees(pixels,model,hit['box'])]
         return _resolve(hits,False)
+    if previous.get('method')=='text':
+        # Same size, a few pixels of slack: the label must still read the same.
+        hits=text_candidates(rgb(frame),model,(previous['scale'],),color_mismatch,check or (lambda:None),limit=3)
+        hits=[hit for hit in hits if abs(hit[3]-w)<=2 and abs(hit[4]-h)<=2]
+        return _resolve(pose_matches(hits,model,offset,'text'),False)
     if previous.get('method') in ('exact_rgb','scaled_rgb'):
         reference=model.pixels
         if previous['method']=='scaled_rgb':

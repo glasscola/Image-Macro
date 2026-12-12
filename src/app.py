@@ -34,7 +34,7 @@ from macro_tabs import MAX_TABS, tab_count, tab_name, tab_project, tab_steps
 from parallel_run import ParallelRun
 from tab_editor import TabEditor
 
-APP_TITLE='Image Macro v60'
+APP_TITLE='Image Macro v61'
 BG='#f0f4f9'
 WHITE='#ffffff'
 INK='#14253b'
@@ -453,6 +453,11 @@ class App(TabEditor,WorkflowEditor,TkinterDnD.Tk):
             if core.repeat_waits_for_image(s,self.project.get('workflow_repeats',1)==0):
                 wait='반복 중 · 나타날 때까지 대기'
             desc=wait
+            if s.get('alternates'):
+                desc+=f' · 다른 모양 {len(s["alternates"])}개'
+            anchor=self.project['images'].get((s.get('anchor') or {}).get('image'))
+            if anchor:
+                desc+=f' · 기준점 ‘{anchor.get("name","기준")}’ 옆'
             if s['id'] in self.collapsed:
                 desc+=f' · 행동 {len(s["children"])+len(s["otherwise"])}개 접힘'
         elif kind=='loop':
@@ -792,6 +797,18 @@ class App(TabEditor,WorkflowEditor,TkinterDnD.Tk):
             else:
                 menu.add_command(label='찾았을 때 행동 추가',command=lambda:self.add_menu(at=(s['children'],len(s['children'])),x=x,y=y))
             menu.add_command(label='못 찾았을 때 행동 추가',command=lambda:self.add_menu(at=(s['otherwise'],len(s['otherwise'])),x=x,y=y))
+        if s['kind'] in ('image','wait','find','condition') and s.get('image') in self.project['images']:
+            menu.add_command(label='지금 화면에서 찾아보기',command=lambda:self.test_step(s))
+            if self.editable():
+                looks=tk.Menu(menu,tearoff=0)
+                if len(s.get('alternates',[]))<8:
+                    looks.add_command(label='다른 모양 추가… (마우스를 올린 상태 등)',command=lambda:self.add_alternate(s))
+                if s.get('alternates'):
+                    looks.add_command(label='다른 모양 모두 지우기',command=lambda:self.change(s,alternates=[]))
+                looks.add_command(label='기준점 지정… (옆에 있는 글자·아이콘)',command=lambda:self.set_anchor(s))
+                if s.get('anchor'):
+                    looks.add_command(label='기준점 해제',command=lambda:self.change(s,anchor=None))
+                menu.add_cascade(label='찾는 방법',menu=looks)
         menu.add_command(label='이 단계 전 간격…',command=lambda:self.edit_number(s,'before','시작 전 간격 (초)',0.,3600.))
         menu.add_command(label='실행 제외' if s['enabled'] else '다시 포함',command=lambda:self.change(s,enabled=not s['enabled']))
         menu.add_separator()
@@ -864,14 +881,15 @@ class App(TabEditor,WorkflowEditor,TkinterDnD.Tk):
                 replace['image']=uid
                 replace.update(scope)
                 self.render()
-            else:
-                s=core.step('image')
-                s.update(image=uid,image_action='actions',wait_forever=True,**scope)
-                self.insert(s,at,snapshot=False)
+                return replace
+            s=core.step('image')
+            s.update(image=uid,image_action='actions',wait_forever=True,**scope)
+            self.insert(s,at,snapshot=False)
+            return s
         except Exception as e:
             messagebox.showerror('이미지 추가',str(e),parent=self)
 
-    def check_new_capture(self,dialog,advice,limit,selection,image,window):
+    def check_new_capture(self,dialog,advice,limit,selection,image,window,landmark=None):
         """Search the capture-time screen for other places like the new image."""
         import threading
         from capture_check import advice as advice_text, check_capture
@@ -900,6 +918,10 @@ class App(TabEditor,WorkflowEditor,TkinterDnD.Tk):
                 return
             if result['elsewhere'] and result['in_window'] is False:
                 limit.set(True)
+            elif result['elsewhere'] and landmark is not None:
+                # Several look-alikes even inside the window: offer an anchor.
+                landmark[0].set(True)
+                landmark[1].pack(anchor='w',after=advice)
             advice.configure(text=advice_text(result,window_label(window)))
         dialog.after(80,show)
 
@@ -936,13 +958,18 @@ class App(TabEditor,WorkflowEditor,TkinterDnD.Tk):
         advice=tk.Label(dialog,text='이 화면에서 비슷한 곳을 확인하는 중…' if selection else '',
                         bg=WHITE,fg=INK,padx=16,pady=4,justify='left',wraplength=420)
         advice.pack(anchor='w')
+        anchor_next=tk.BooleanVar(dialog,value=False)
+        anchor_box=tk.Checkbutton(dialog,text='추가한 뒤 기준점(바로 옆 글자·아이콘) 선택하기',variable=anchor_next,
+                                  bg=WHITE,fg=INK,activebackground=WHITE,padx=12,anchor='w')
         if selection:
-            self.check_new_capture(dialog,advice,limit,selection,image,window)
+            self.check_new_capture(dialog,advice,limit,selection,image,window,(anchor_next,anchor_box))
         controls=tk.Frame(dialog,bg=WHITE,padx=16,pady=12)
         controls.pack(fill='x')
         def confirm():
             dialog.destroy()
-            self.add_image(image,roi=roi,at=at,replace=replace,window=window,window_scope=limit.get())
+            added=self.add_image(image,roi=roi,at=at,replace=replace,window=window,window_scope=limit.get())
+            if added and anchor_next.get():
+                self.after(150,lambda:self.set_anchor(added))
         self.button(controls,'이 이미지 사용',confirm,True).pack(side='right')
         self.button(controls,'취소',dialog.destroy).pack(side='right',padx=6)
         dialog.bind('<Escape>',lambda _:dialog.destroy())
@@ -1764,6 +1791,102 @@ class App(TabEditor,WorkflowEditor,TkinterDnD.Tk):
         caption='노란 상자가 찾은 위치입니다.' if result.get('found') else '이 화면에서는 대상을 찾지 못했습니다.'
         tk.Label(win,text=caption,padx=12,pady=8).pack()
 
+    def add_alternate(self,s):
+        def picked(image,roi):
+            try:
+                self.snapshot()
+                uid=self.asset(image,(self.project['images'].get(s['image'],{}).get('name') or '대상')+' · 다른 모양',roi)
+                s['alternates']=[*s.get('alternates',[]),uid][:8]
+                self.render()
+            except Exception as error:
+                messagebox.showerror('다른 모양 추가',str(error),parent=self)
+        select_screen(self,'image',picked)
+
+    def set_anchor(self,s):
+        """The user selects a landmark (a name, a label) next to the target.
+        The target closest to it on that same screen fixes the offset."""
+        from anchor_setup import locate_near
+        def picked(image,roi):
+            selection=getattr(self,'last_selection',None)
+            target=self.project['images'].get(s['image'])
+            if not selection or tuple(selection['rect'])!=tuple(roi) or not target:
+                messagebox.showerror('기준점 지정','기준점을 다시 선택하세요.',parent=self)
+                return
+            point=locate_near(selection,core.decode_image(target['data']),target.get('dpi',96),s)
+            if point is None:
+                messagebox.showinfo('기준점 지정','기준점 근처에서 대상을 찾지 못했습니다.\n'
+                                    '대상 바로 옆의 글자나 아이콘을 선택하세요.',parent=self)
+                return
+            x,y,w,h=roi
+            self.snapshot()
+            uid=self.asset(image,'기준점',roi)
+            s['anchor']=dict(image=uid,dx=point[0]-(x+w/2),dy=point[1]-(y+h/2))
+            self.render()
+        select_screen(self,'image',picked)
+
+    def test_step(self,s):
+        """Search the current screen once for this step's image and show where.
+        Nothing is clicked."""
+        import threading, time as clock
+        if self.runner:
+            messagebox.showinfo('지금 화면에서 찾아보기','실행 중에는 시험할 수 없습니다.',parent=self)
+            return
+        outcome={}
+        def work():
+            try:
+                runner=core.Runner(self.project,lambda *_:None,output=lambda *_:None,validated=True)
+                settings=dict(core.step(s['kind']),**s)
+                started=clock.perf_counter()
+                outcome['result']=runner.probe(settings,budget=8)
+                outcome['ms']=round((clock.perf_counter()-started)*1000)
+                outcome['frame']=runner.last_frame
+                outcome['origin']=runner.last_origin
+            except Exception as error:
+                outcome['error']=error
+        def start():
+            worker=threading.Thread(target=work,daemon=True,name='Image Macro step test')
+            worker.start()
+            def done():
+                if worker.is_alive():
+                    self.after(60,done)
+                    return
+                self.deiconify()
+                self.show_test_result(outcome)
+            self.after(60,done)
+        self.withdraw()
+        self.after(250,start)
+
+    def show_test_result(self,outcome):
+        from PIL import ImageDraw
+        win=self.dialog('지금 화면에서 찾아보기')
+        result=outcome.get('result') or {}
+        frame=outcome.get('frame')
+        if frame is not None:
+            preview=frame.copy()
+            if result.get('box'):
+                x,y,w,h=result['box']
+                ox,oy=outcome['origin']
+                pad=max(4,min(w,h)//4)
+                ImageDraw.Draw(preview).rectangle((x-ox-pad,y-oy-pad,x-ox+w+pad,y-oy+h+pad),
+                                                  outline='#ffb000',width=max(4,preview.width//400))
+            preview.thumbnail((900,560))
+            photo=ImageTk.PhotoImage(preview,master=win)
+            shown=tk.Label(win,image=photo,bg=WHITE)
+            shown.photo=photo
+            shown.pack(padx=12,pady=(12,0))
+        status=result.get('status')
+        if 'error' in outcome:
+            text='화면을 읽을 수 없습니다. 대상 창이 열려 있는지 확인하세요.'
+        elif result.get('found'):
+            text=f'노란 상자 위치에서 찾았습니다 · {outcome["ms"]} ms · 클릭은 하지 않았습니다.'
+        elif status=='ambiguous':
+            text='비슷한 곳이 여러 개라 한 곳을 고르지 못했습니다. 영역이나 창을 지정해 보세요.'
+        else:
+            text='이 화면에서는 찾지 못했습니다.'
+        tk.Label(win,text=text,bg=WHITE,fg=INK,padx=12,pady=10,wraplength=760,justify='left').pack(anchor='w')
+        self.button(win,'닫기',win.destroy,True).pack(anchor='e',padx=12,pady=(0,12))
+        win.bind('<Escape>',lambda _:win.destroy())
+
     def show_log(self):
         win=tk.Toplevel(self)
         win.title('실행 기록')
@@ -1774,5 +1897,24 @@ class App(TabEditor,WorkflowEditor,TkinterDnD.Tk):
         text.configure(state='disabled')
 
 
+def self_check(path):
+    """Installation check without opening a window: --self-check <file>."""
+    import json, text_ocr
+    from recognition_features import Model
+    from recognition_text import template_text
+    sample=Image.new('RGB',(90,40),(40,110,200))
+    from PIL import ImageDraw, ImageFont
+    try:
+        font=ImageFont.truetype('malgunbd.ttf',18)
+    except OSError:
+        font=ImageFont.load_default()
+    ImageDraw.Draw(sample).text((18,8),'저장',font=font,fill='white')
+    report=dict(title=APP_TITLE,ocr=text_ocr.available(),read=template_text(Model(sample)))
+    Path(path).write_text(json.dumps(report,ensure_ascii=False),encoding='utf-8')
+
+
 if __name__=='__main__':
-    App(sys.argv[1] if len(sys.argv)>1 else None).mainloop()
+    if len(sys.argv)>2 and sys.argv[1]=='--self-check':
+        self_check(sys.argv[2])
+    else:
+        App(sys.argv[1] if len(sys.argv)>1 else None).mainloop()

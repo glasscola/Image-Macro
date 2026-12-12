@@ -69,4 +69,5 @@ def advice(result, window_name=''):
     if result['in_window'] is False and window_name:
         return (f'다른 창에 비슷한 곳이 있습니다. ‘{window_name}’ 창 안에서만 찾도록 '
                 '아래 항목을 켜 두었습니다.')
-    return '이 화면에 비슷한 곳이 더 있습니다. 더 넓게 선택하거나 검색 범위를 지정하세요.'
+    return ('이 화면에 비슷한 곳이 더 있습니다. 추가한 뒤 바로 옆의 글자나 아이콘을 '
+            '기준점으로 선택하면 그 옆의 대상만 찾습니다.')

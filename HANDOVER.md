@@ -52,6 +52,39 @@ Updated: 2026-12-12
 - Release: `dist/ImageMacro-v60-Windows-x64.zip` (78 MB) built. Merge, push and GitHub release pending user confirmation.
 - Next: OCR-based text confirmation, stage consolidation step 2, real-click measurement.
 
+### 2026-12-12 — Version comparison re-measured; laptop test rig connected
+
+- Request: compare speed and accuracy with earlier versions; review further improvements; prepare laptop verification.
+- Re-measured v16/v22/v25/v42/v58/v59/v60 on the fixed synthetic sets (set1, set3; set2 for v16/v59/v60) and on the 72 real captures, sequentially on this PC.
+  - Synthetic, 3 sets: v16 83.1%, v59 79.7%, v60 89.9%; wrong-spot clicks 20 / 15 / 0; negatives clicked 17 / 24 / 4 of 174.
+  - Real captures: v16-v25 72/72; v42-v59 clicked 28 of 48 lookalike screens and found 6/12 on the other-DPI monitor; v60 72/72. The real-screen regression started at v42 (early stop on a near match).
+  - Speed (median): target visible quick 27 ms (v16) / 37 (v59) / 44 (v60); no target full pass 651 / 107 / 712 ms. v42-v59 were fast only because they stopped early.
+  - v60 remaining failures (100 of 990): re-rendered text buttons 41, repeated-region ambiguity 28, blurred/JPEG small icons 24, text decoy clicked 4, other 3.
+- Proposals only (not decided): T1 OCR text confirmation (+2~4%p, confidence 6/10), T2 skip unchanged screen areas, T3 stage consolidation, T4 real-screen corpus + gate, F1 state variants, F2 anchor-relative search, F3 test-this-step, F4 fallback step. Confidence now scored 0-10 at the user's request.
+- Decided by user: verification on the laptop `byeong` over Tailscale (not as a monitor). Google images rejected as test data (no ground truth/DPI/states); plan is UI Automation-based auto-collection on the laptop.
+- Laptop: i5-1340P, 16 GB, 2880x1800 at 200 %, one display, no Python (ship tools as exe). OpenSSH (Win32-OpenSSH 10.4 via winget) running, firewall rule `sshd-desktop` allows only 100.91.197.65, key-only login (password and keyboard-interactive off; `sshd_config.bak` kept). Key on this PC: `%USERPROFILE%\.ssh\id_ed25519_byeong` (stored there, not in any note). To turn off afterwards: `Stop-Service sshd; Set-Service sshd -StartupType Disabled; Remove-NetFirewallRule -Name sshd-desktop`.
+- Release of v60 (merge, push, GitHub release) still awaits user confirmation.
+
+### 2026-12-12 — v60 released; v61 built (OCR, learning, anchors, alternates, step test)
+
+- Released v60: `a2d9054` pushed to `main` (fast-forward), branch `v60-accuracy` pushed, GitHub release v60 with ImageMacro-v60-Windows-x64.zip (78,355,343 bytes, upload confirmed). Before release v60 was launched on the laptop (title "Image Macro v60", responding).
+- User decisions: verification runs on the laptop `byeong`; web/Google images may be used for local measurement only (`benchmarks/local_images/`, gitignored), never committed; speed option A chosen (heavy last pass every 2 s); accuracy goal = correct or safely held, 0 wrong clicks.
+- v61 changes (branch `v61`):
+  - `src/text_ocr.py`, `src/recognition_text.py`: Windows OCR confirms labels re-rendered at another size; proposals from half-resolution correlation, filtered by color and fill, accepted only on exact text. Stage `text` in `search_regions` after outline; recheck path for method `text`.
+  - `src/recognition.py`: final pass (`recovery='final'`) skips stages already run (identical results); per-search frame/Screen cache (`_FRAMES`); `heavy=False` stops before the final pass.
+  - `src/core.py`: `HEAVY_EVERY=2.0`; poll loop runs the heavy pass at most every 2 s per step, also on an unchanged screen; `learn()` keeps the found appearance in memory (max 3 per step) and `probe_learned()` tries it first by exact pixels; step fields `alternates` (other looks, max 8) and `anchor` (image, dx, dy); `probe_near_anchor()` searches only around the landmark.
+  - `src/anchor_setup.py`: anchor registration searches same row, then column, then around.
+  - `src/app.py`: card menu 찾는 방법 (다른 모양 추가/지우기, 기준점 지정/해제), 지금 화면에서 찾아보기 (no click), capture dialog offers anchor selection when look-alikes exist, `--self-check <file>`, title v61. `src/capture_check.py` advice text. `ImageMacro.spec` hidden winrt imports; `src/requirements.txt` winrt packages.
+  - Tests: `src/test_v61.py`; 169 unit tests pass. Learning verified only on the live desktop (570 ms first find via OCR, then 57-63 ms).
+- Measurements:
+  - Synthetic (330 x 3): v61 94.2 / 90.3 / 90.3 % (v60 91.8 / 89.7 / 88.2), 0 wrong clicks, negatives clicked 1/1/2; safe 99.7 / 99.7 / 99.4 %. Gate baseline raised to 310/297/297.
+  - Laptop (2880x1800, 200 %, `laptop_check.py` exe, 48 cases): v60 and v61 equal accuracy, 0 wrong, 0 negatives clicked; no-target light full pass 1273 -> 484 ms; quick no-target 356 -> 321 ms; target visible 46/48 ms. v61 exe on laptop: self-check OCR true, read "저장", window title "Image Macro v61".
+  - Desktop live: target visible 47 ms; no-target quick 105-113 ms; full heavy pass ~870 ms (runs every 2 s).
+- Not kept: more OCR proposals (+1 case, more OCR calls on empty screens); dropping the final pass (-5 to -9 cases).
+- Not done / open: 100 ms for the no-target search (laptop quick pass ~320 ms; needs a different design or accepting accuracy loss); per-case solvable/unsolvable classification of remaining failures; blur-matched comparison (deferred to v62); learning has no unit test.
+- Laptop test files are in `%USERPROFILE%\ImageMacroTest` (screen captures stay there).
+- Next: user confirmation to push `v61` and publish the v61 release.
+
 ## Working agreement for future changes
 
 For each application update, append a dated entry here and to `E:\obsidian\00_AI\Image Macro 인수인계.md`. Record:
@@ -73,3 +106,4 @@ No implementation task is specified yet. On the next requested update, inspect t
 
 - `E:\obsidian\00_AI\Image Macro 인수인계.md`
 - `E:\obsidian\AI 개발\Image Macro.md`
+- `E:\obsidian\00_AI\노트북 SSH 원격 연결 방법.md` (laptop test rig over Tailscale SSH)

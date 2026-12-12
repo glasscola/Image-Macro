@@ -1,6 +1,40 @@
-# Accuracy benchmark (2026-12-12, v60)
+# Accuracy benchmark (2026-12-12, v60 and v61)
 
-## Results
+## v61 results
+
+Same sets and scoring as below. "Safe" = correct, held or not found; nothing clicked in the wrong place.
+
+| Set | v60 correct | **v61 correct** | Wrong-spot clicks | Negatives clicked | v61 safe |
+|---|---|---|---|---|---|
+| 1 | 91.8% | **94.2%** | 0 | 1 of 58 | 99.7% |
+| 2 | 89.7% | **90.3%** | 0 | 1 of 58 | 99.7% |
+| 3 (unseen) | 88.2% | **90.3%** | 0 | 2 of 58 | 99.4% |
+
+All earlier versions on the same sets (3 sets: v16 83.1%, v59 79.7%, v60 89.9%, v61 91.6%):
+v16/v22/v25 83.3% and 82.1% (sets 1/3), v42/v58/v59 79.4-80.0% and 77.3-77.6%.
+
+Real captures (72, desktop): v16-v25 72/72; v42-v59 clicked 28 of 48 look-alike screens and found
+6/12 targets on the other-DPI monitor; v60 and v61 72/72.
+
+Test laptop (i5-1340P, 2880x1800 at 200 %, `laptop_check.py`, samples cut from its own screen):
+v60 and v61 both 0 wrong clicks and 0 negatives clicked; every miss was a hold on a screen with
+several similar places. Median times there:
+
+| | v60 | v61 |
+|---|---|---|
+| Target visible, quick pass | 46 ms | 48 ms |
+| No target, quick pass | 356 ms | 321 ms |
+| No target, full pass the polling loop runs | 1273 ms | **484 ms** (heavy last pass every 2 s) |
+
+What changed: OCR confirmation of re-rendered labels (+17 cases, 0 wrong), the last rescue pass no
+longer repeats stages that already ran (identical results), frame conversions cached per search, and
+the heaviest pass runs every 2 s while waiting. Tried and not kept: more OCR proposals (+1 case for
+more OCR calls on empty screens); dropping the last pass (-5 to -9 cases, blurred and tiny icons).
+
+Remaining misses: re-rendered labels OCR cannot confirm, blurred/JPEG 22 px icons whose shape is
+gone, and repeated look-alike regions, where holding is the safe answer.
+
+## v60 results
 
 Synthetic sets: 330 cases each, 1920x1080. Set 3 was generated only after all tuning and
 used once for the final check.
@@ -39,6 +73,7 @@ Manual steps:
     python -I retry8.py <src> <dir> res/<name>.json       # writes res/<name>_b8.json
     python score.py <dir> v59,v60 <folder with <name>.json>
     python live_capture.py <src> <out>; python -I run_live.py <src> <out> <label>   # real monitors
+    laptop_check.exe <versions_dir> <out> [samples]     # build: PyInstaller --onedir laptop_check.py (+ winrt OCR modules); LIGHT=1 times the light full pass
 
 run_version.py calls search_regions like the app (quick pass, then full pass, fast=True,
 default scales, threshold .9). retry8.py re-runs 'incomplete' results with budget 8, as the

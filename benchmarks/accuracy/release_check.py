@@ -3,7 +3,7 @@
     python benchmarks/accuracy/release_check.py [work_dir]
 
 Generates the sets (once), runs ../../src like the app does, and fails when any
-set has a wrong-spot click or its accuracy falls below the v60 baseline.
+set has a wrong-spot click or its accuracy falls below the v61 baseline.
 """
 import json, os, subprocess, sys, tempfile
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -11,8 +11,8 @@ ROOT = os.path.dirname(os.path.dirname(HERE))
 SRC = os.path.join(ROOT, 'src')
 EDITOR = os.path.join(ROOT, 'docs', 'editor.png')
 WORK = sys.argv[1] if len(sys.argv) > 1 else os.path.join(tempfile.gettempdir(), 'image-macro-accuracy')
-# Measured for v60 on 2026-12-12 (330 cases each). Allow one case of noise.
-BASELINE = {'set1': 302, 'set2': 295, 'set3': 290}
+# Measured for v61 on 2026-12-12 (330 cases each; v60 was 303/296/291). Allow one case of noise.
+BASELINE = {'set1': 310, 'set2': 297, 'set3': 297}
 SETS = {'set1': 'make_dataset.py', 'set2': 'make_holdout.py', 'set3': 'make_final.py'}
 
 sys.path.insert(0, HERE)

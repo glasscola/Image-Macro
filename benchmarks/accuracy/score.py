@@ -41,7 +41,7 @@ if __name__ == '__main__':
         pos = sum(1 for r in rows if cases[r['id']]['expect'] not in ('none','dup_decoy'))
         neg = len(rows) - pos
         a = per['all']
-        print(f"\n## {v}: correct {a['OK']}/{len(rows)} ({a['OK']/len(rows):.1%}) | WRONG click {a['WRONG']} | FP(negative clicked) {a['FP']}/{neg} | MISS {a['MISS']} | AMBIG {a['AMBIG']} | median {st.median(ms):.0f}ms p95 {sorted(ms)[int(.95*len(ms))]:.0f}ms")
+        print(f"\n## {v}: correct {a['OK']}/{len(rows)} ({a['OK']/len(rows):.1%}) | WRONG click {a['WRONG']} | FP(negative clicked) {a['FP']}/{neg} | MISS {a['MISS']} | AMBIG {a['AMBIG']} | safe (correct or held, nothing wrong clicked) {(len(rows)-a['WRONG']-a['FP'])/len(rows):.1%} | median {st.median(ms):.0f}ms p95 {sorted(ms)[int(.95*len(ms))]:.0f}ms")
         print("   by kind: " + " | ".join(f"{k} {kind[k]['OK']}/{sum(kind[k].values())}" for k in kind))
         print("   by group: " + " | ".join(f"{k} {grp[k]['OK']}/{sum(grp[k].values())}" for k in sorted(grp)))
         print("   errors by kind: " + " | ".join(f"{k}:{dict((o,n) for o,n in kind[k].items() if o!='OK')}" for k in kind if kind[k]['OK'] < sum(kind[k].values())))

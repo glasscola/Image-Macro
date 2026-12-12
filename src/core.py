@@ -2,6 +2,7 @@
 import base64, copy, io, json, math, threading, time, uuid
 from pathlib import Path
 import cv2
+import numpy as np
 from PIL import Image
 from imacro_flow import Workflow, Jump, validate_flow
 from automation_errors import CaptureError, PointerMoved, TargetUnavailable, WindowMissing
@@ -14,6 +15,8 @@ KINDS = {'image':'이미지 작업','text':'글자 입력','scroll':'스크롤',
  'loop':'반복 그룹', 'condition':'이미지 조건', 'break':'이 반복 탈출',
  'continue':'다음 반복', 'stop':'전체 정지', 'record':'녹화 동작'}
 
+HEAVY_EVERY=2.0
+
 def step(kind):
     return dict(id=uuid.uuid4().hex, kind=kind, name=KINDS[kind], enabled=True,
       image='', threshold=.9, timeout=10., stable=1, scales=[.8,.9,1.,1.1,1.2],
@@ -21,7 +24,7 @@ def step(kind):
       x2=200,y2=200,key='enter', failure='stop', children=[], otherwise=[],
       events=[], watch='', watch_timing='during',watch_apply='action',watch_action='break',
       image_mode='wait',image_action='click',button='left',clicks=1,interval=.1,text='',scroll=3,
-      color_match=True, window=None, window_scope=False)
+      color_match=True, window=None, window_scope=False, alternates=[], anchor=None)
 
 def encode_image(im):
     buf=io.BytesIO(); im.convert('RGB').save(buf,format='PNG')
@@ -96,6 +99,15 @@ def validate(p,ready=True,*,on_legacy_motion=None):
                                        not all(isinstance(window.get(k,''),str) for k in ('title','cls','exe'))):
                 raise ValueError('창 설정 오류')
             if not isinstance(s.get('window_scope',False),bool): raise ValueError('창 설정 오류')
+            alternates=s.get('alternates',[])
+            if not isinstance(alternates,list) or len(alternates)>8 or not all(isinstance(a,str) for a in alternates):
+                raise ValueError('다른 모양 설정 오류')
+            if any(a not in p['images'] for a in alternates): raise ValueError('다른 모양 이미지 누락')
+            anchor=s.get('anchor')
+            if anchor is not None:
+                if not isinstance(anchor,dict) or anchor.get('image') not in p['images']:
+                    raise ValueError('기준점 설정 오류')
+                number(anchor.get('dx',0),-30000,30000); number(anchor.get('dy',0),-30000,30000)
             if s['button'] not in MOUSE_BUTTON_LABELS:raise ValueError('마우스 버튼 오류')
             number(s['clicks'],1,100);number(s['interval'],0,60)
             if ready and s['kind'] in ('image','wait','find','condition') and s['enabled'] and s['image'] not in p['images']: raise ValueError(s['name']+': 이미지를 선택하세요.')
@@ -150,7 +162,7 @@ def expand_image_clicks(project):
             image['image_action']='actions'
 
 
-from recognition import match, search_regions, Model, recheck
+from recognition import match, search_regions, Model, recheck, _full_box
 
 
 def scoped(s):
@@ -191,6 +203,8 @@ class Runner(Workflow):
         self.results={}; self.watches=[]; self.last_watch=0; self.held_keys=set(); self.paused_time=0
         self.probe_cache=threading.local()
         self.recovery_thread=None
+        self.heavy_at={}
+        self.learned={}
         self.last_frame=None
         self.route_frame = None
         self.continuous=self.p.get('workflow_repeats',1)==0
@@ -209,13 +223,100 @@ class Runner(Workflow):
             raise CaptureError(str(error)) from error
 
     def probe(self,s,image=None,*,shared_frame=None,diagnostic=True,budget=1,quick=False,
-              checkpoint=None,runtime_capture=None):
-        roi=self.area(s)
+              checkpoint=None,runtime_capture=None,heavy=True):
+        """Search for the step's image; with alternates (other looks of the same
+        target) and an anchor (a landmark the target sits next to)."""
+        options=dict(diagnostic=diagnostic,budget=budget,quick=quick,checkpoint=checkpoint,
+                     runtime_capture=runtime_capture,heavy=heavy)
+        if image is None and s.get('anchor'):
+            return self.probe_near_anchor(s,shared_frame,options)
+        r=self.probe_one(s,image,shared_frame=shared_frame,**options)
+        if image is not None or r['found'] or r.get('status')=='ambiguous' or not s.get('alternates'):
+            return r
+        frame,used,_=self.probe_cache.frame
+        for other in s['alternates']:
+            if other not in self.templates:
+                continue
+            alt=self.probe_one(s,other,exact_frame=(frame,used),**options)
+            if alt['found'] or alt.get('status')=='ambiguous':
+                return dict(alt,image=other)
+        return r
+
+    def learn(self,s,r):
+        """Remember how the target actually looks on this screen when it was
+        found by a slower, tolerant path (another size, the label's text...).
+        Later searches in this run compare those pixels exactly first.
+        Kept in memory only; the project is not changed."""
+        method=r.get('method')
+        if not self.native_capture or s.get('anchor') or not r.get('box'):
+            return
+        if method in ('exact_rgb','learned') or (method is None and abs(r.get('scale',1)-1)<.03):
+            return
+        try:
+            model=self.templates[r.get('image') or s['image']]
+            x,y,w,h=_full_box(r,model) if method=='silhouette' else r['box']
+            if w<6 or h<6 or w>4000 or h>4000:
+                return
+            image=self.capture((x,y,w,h))
+            if image.size!=(w,h):
+                return
+        except Exception:
+            return
+        seen=self.learned.setdefault(s['id'],[])
+        key=f'learned:{s["id"]}:{len(seen)}'
+        self.templates[key]=Model(image)
+        self.p['images'][key]=dict(name='learned',dpi=r.get('dpi',96))
+        seen.append(key)
+        del seen[:-3]
+
+    def probe_learned(self,s,frame,origin,cancel):
+        from recognition_multiscale import exact_anchors
+        pixels=None
+        for key in reversed(self.learned.get(s['id'],[])):
+            model=self.templates[key]
+            if pixels is None:
+                pixels=np.asarray(frame)
+            hits,_=exact_anchors(pixels,model,cancel,2,maximum=8000,candidate_limit=24)
+            if len(hits)>1:
+                return dict(found=False,status='ambiguous',reason='후보 여러 개',box=None,point=None,score=1.)
+            if hits:
+                _,x,y,w,h=hits[0]; ox,oy=origin
+                px=x+min(w-1,round(w*s['offset'][0])); py=y+min(h-1,round(h*s['offset'][1]))
+                return dict(found=True,status='found',reason='발견',score=1.,scale=1,second=0,
+                            box=(x+ox,y+oy,w,h),point=(px+ox,py+oy),method='exact_rgb',image=key)
+        return None
+
+    def probe_near_anchor(self,s,shared_frame,options):
+        anchor=s['anchor']
+        found=self.probe_one(s,anchor['image'],shared_frame=shared_frame,**options)
+        if not found['found']:
+            return dict(found,found=False,box=None,point=None)
+        frame,_,origin=self.probe_cache.frame
+        ax,ay,aw,ah=found['box']
+        scale=found.get('scale',1) or 1
+        target=self.templates[s['image']]
+        cx=ax+aw/2+anchor.get('dx',0)*scale; cy=ay+ah/2+anchor.get('dy',0)*scale
+        w=max(target.width*scale*3,target.width*scale+60); h=max(target.height*scale*3,target.height*scale+40)
+        ox,oy=origin
+        left=max(ox,round(cx-w/2)); top=max(oy,round(cy-h/2))
+        right=min(ox+frame.width,round(cx+w/2)); bottom=min(oy+frame.height,round(cy+h/2))
+        if right-left<4 or bottom-top<4:
+            return dict(found,found=False,status='not_found',box=None,point=None)
+        rect=(left,top,right-left,bottom-top)
+        crop=frame.crop((left-ox,top-oy,right-ox,bottom-oy))
+        near=dict(s,roi=list(rect),window_scope=False)
+        return self.probe_one(near,None,exact_frame=(crop,list(rect)),**options)
+
+    def probe_one(self,s,image=None,*,shared_frame=None,diagnostic=True,budget=1,quick=False,
+                  checkpoint=None,runtime_capture=None,exact_frame=None,heavy=True):
+        roi=self.area(s) if exact_frame is None else exact_frame[1]
         desktop_rect=None
         if self.native_capture and (roi is None or shared_frame is not None):
             from desktop import bounds
             desktop_rect=bounds()
-        if shared_frame is not None:
+        if exact_frame is not None:
+            frame=exact_frame[0]
+        elif shared_frame is not None:
             frame=shared_frame
         elif self.shared_capture is not None:
             try:
@@ -226,9 +327,9 @@ class Runner(Workflow):
             frame=runtime_capture.read(roi,self.capture)
         else:
             frame=self.capture(roi)
-        if desktop_rect is not None and (frame.size!=tuple(desktop_rect[2:]) or bounds()!=desktop_rect):
+        if exact_frame is None and desktop_rect is not None and (frame.size!=tuple(desktop_rect[2:]) or bounds()!=desktop_rect):
             raise CaptureError('화면 배치 변경 중 · 캡처를 다시 확인합니다')
-        if shared_frame is not None and roi:
+        if exact_frame is None and shared_frame is not None and roi:
             ox,oy=desktop_rect[:2] if desktop_rect is not None else (0,0)
             x,y,w,h=roi
             frame=frame.crop((x-ox,y-oy,x-ox+w,y-oy+h))
@@ -253,7 +354,7 @@ class Runner(Workflow):
                         for x,y,w,h in (region['rect'] for region in regions)):
                     raise CaptureError('화면 배치 변경 중 · 캡처를 다시 확인합니다')
             key = (image or s['image'],tuple(origin),repr(regions),tuple(s['scales']),
-                   s['threshold'],tuple(s['offset']),budget,quick,s.get('color_match',True))
+                   s['threshold'],tuple(s['offset']),budget,quick,s.get('color_match',True),heavy)
             scope=tuple(roi) if roi else None
             banks=getattr(self.probe_cache,'banks',None)
             if banks is None:
@@ -267,10 +368,14 @@ class Runner(Workflow):
                 banks[scope]=bank
             results=bank[1]
             r=results.get(key)
+            if r is None and image is None and self.learned.get(s['id']):
+                r=self.probe_learned(s,frame,origin,cancel)
+                if r is not None:
+                    results[key]=r.copy()
             if r is None:
                 r=search_regions(frame,template,regions,origin,s['scales'],source_dpi,
                                  s['threshold'],s['offset'],cancel,budget=budget,quick=quick,fast=True,
-                                 color=s.get('color_match',True))
+                                 color=s.get('color_match',True),heavy=heavy)
                 if len(results)>=48:
                     results.pop(next(iter(results)))
                 results[key]=r.copy()
@@ -282,9 +387,11 @@ class Runner(Workflow):
             if r['box'] and roi:
                 x,y,w,h=r['box']; px,py=r['point']
                 r.update(box=(x+roi[0],y+roi[1],w,h),point=(px+roi[0],py+roi[1]))
+        used_origin=tuple(roi[:2]) if roi else (tuple(origin) if self.native_capture else (0,0))
+        self.probe_cache.frame=(frame,roi,used_origin)
         if diagnostic:
             self.last_frame=frame
-            self.last_origin=roi[:2] if roi else (origin if self.native_capture else (0,0))
+            self.last_origin=used_origin
             self.last_detection=r
         return r
     def confirm_target(self, s, previous):
@@ -311,11 +418,11 @@ class Runner(Workflow):
             frame = self.capture(area)
             left,top = area[:2] if area else (0,0)
         if not frame.getbbox():
-            if s['kind']!='condition' and self.templates[s['image']].silhouette is not None:
+            if s['kind']!='condition' and self.templates[previous.get('image') or s['image']].silhouette is not None:
                 return None
             raise CaptureError('화면 판정 불가: 검은 화면')
         local = dict(previous,box=(x-left,y-top,w,h))
-        result=recheck(frame,self.templates[s['image']],local,s['threshold'],s['offset'],
+        result=recheck(frame,self.templates[previous.get('image') or s['image']],local,s['threshold'],s['offset'],
                        lambda:self.check(False),color=s.get('color_match',True))
         if not result['found']:
             return None
@@ -544,12 +651,13 @@ class Runner(Workflow):
         finally:
             stop.set()
 
-    def start_image_recovery(self,step,stop,result,frame=None):
+    def start_image_recovery(self,step,stop,result,frame=None,heavy=True):
         def checkpoint():
             if stop.is_set() or self.cancel.is_set() or self.paused.is_set():
                 raise Halt()
         try:
-            candidate=self.probe(step,shared_frame=frame,diagnostic=False,checkpoint=checkpoint,budget=2)
+            candidate=self.probe(step,shared_frame=frame,diagnostic=False,checkpoint=checkpoint,budget=2,
+                                 heavy=heavy)
             if candidate['found'] and not stop.is_set():
                 result.append(candidate)
         except (Halt,CaptureError):
@@ -573,6 +681,7 @@ class Runner(Workflow):
         recovered=[]
         next_recovery=time.monotonic()+(.16 if not scoped(s) else .32)
         recovery_frame=None
+        light_frame=None
         outage_started=None
         while True:
             started=time.monotonic()
@@ -602,11 +711,21 @@ class Runner(Workflow):
                     if quick and recovery_stop and not r['found'] and checks>=2 and started>=next_recovery and (
                             self.recovery_thread is None or not self.recovery_thread.is_alive()):
                         frame = self.last_frame
-                        if runtime_capture is None or frame is None or frame is not recovery_frame:
+                        # The last, most expensive rescue pass runs at most every
+                        # HEAVY_EVERY seconds per step: it finds rare targets
+                        # (blurred or tiny icons), and waiting screens otherwise
+                        # spend most of their CPU there. An unchanged screen that
+                        # only had the light pass still gets the heavy one.
+                        due=time.monotonic()-self.heavy_at.get(s['id'],-1e9)>=HEAVY_EVERY
+                        if (runtime_capture is None or frame is None or frame is not recovery_frame
+                                or (due and light_frame is frame)):
                             recovery_frame = frame
+                            light_frame = None if due else frame
+                            if due:
+                                self.heavy_at[s['id']]=time.monotonic()
                             shared = frame if not scoped(s) else None
                             worker=threading.Thread(target=self.start_image_recovery,
-                                                    args=(s,recovery_stop,recovered,shared),
+                                                    args=(s,recovery_stop,recovered,shared,due),
                                                     daemon=True,
                                                     name='ImageMacro precise search')
                             try:
@@ -652,6 +771,7 @@ class Runner(Workflow):
                 if r['found']:
                     with self.route_lock:
                         self.seen_images.add(s['id'])
+                    self.learn(s,r)
                 return r
             budget=min(8,budget*2) if status=='incomplete' and not quick and checks>2 else 1
             self.report_wait(s['id'],round(elapsed),status,r['reason'])
