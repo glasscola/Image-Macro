@@ -2,7 +2,15 @@
 
 Updated: 2026-12-12
 
-## Current state
+## 2026-12-12 · Current working copy
+
+- Open `E:\바탕화면\ai code\Image Macro` in VS Code, Claude Code or Codex. This junction points to `E:\Codex\Codex\2026-11-17\rlg\work\github-image-macro`. Both paths edit the same files. Preserve the target and its parents during cleanup.
+- The working directory was in use when the desktop layout was set up. The junction preserves the active session. A future physical move requires closing the processes holding the original directory and updating the desktop link and inventory together.
+- At the time of the path check the branch was `v63`, HEAD `e7c5cbe`. Before this note changed, 12 tracked files had edits and 9 files were untracked. Check `git status --short --branch` again before editing. Preserve the in-progress work. Branch names do not establish release status.
+- `git fsck --full --no-dangling` succeeded through the desktop path. No application build, release or functional test was part of this workspace change.
+- Local handover: `E:\obsidian\00_AI\Image Macro 인수인계.md`. Archive inventory: `E:\obsidian\00_AI\프로젝트 보관 인수인계.md`.
+
+## Historical baseline before the first handover
 
 - Repository: `https://github.com/glasscola/Image-Macro`
 - Working folder: `E:\Codex\Codex\2026-11-17\rlg\work\github-image-macro`
@@ -121,7 +129,7 @@ For each application update, append a dated entry here and to `E:\obsidian\00_AI
 
 Keep proposals distinct from user-approved decisions. Do not infer a feature or change direction from this handover alone; ask when a decision would materially affect behavior or scope.
 
-## Next step
+## Historical next step at initial setup
 
 No implementation task is specified yet. On the next requested update, inspect the current branch and working tree first, confirm the requested behavior and scope, implement and validate it, then append results to both handover locations.
 

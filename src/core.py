@@ -1,11 +1,11 @@
 """Image Macro: portable project model, image matching and cancellable runner."""
 import base64, copy, io, json, math, threading, time, uuid
 from pathlib import Path
-import cv2
 import numpy as np
 from PIL import Image
 from imacro_flow import Workflow, Jump, validate_flow
 from automation_errors import CaptureError, PointerMoved, TargetUnavailable, WindowMissing
+from error_report import public_message, report
 from macro_tabs import tab_count, tab_steps, validate_tabs
 from contextlib import ExitStack, nullcontext
 from desktop import MOUSE_BUTTON_LABELS
@@ -13,10 +13,45 @@ from desktop import MOUSE_BUTTON_LABELS
 KINDS = {'image':'이미지 작업','text':'글자 입력','scroll':'스크롤','hold':'키 누르고 있기','wait':'이미지 기다리기', 'find':'이미지 찾기', 'click':'찾은 위치 클릭',
  'point':'좌표 클릭', 'drag':'드래그', 'key':'키 입력', 'delay':'시간 대기',
  'loop':'반복 그룹', 'condition':'이미지 조건', 'break':'이 반복 탈출',
- 'continue':'다음 반복', 'stop':'전체 정지', 'record':'녹화 동작'}
+ 'continue':'다음 반복', 'stop':'전체 정지', 'record':'녹화 동작',
+ 'value_set':'값 바꾸기', 'value_if':'값 조건'}
+
+VALUE_OPS = {'set':'정하기','add':'더하기'}
+VALUE_TESTS = {'>=':'이상','<=':'이하','==':'같음','!=':'다름','>':'초과','<':'미만'}
+SCHEDULE_KINDS = ('daily','every','open')
+
+def value_holds(value, test, amount):
+    return {'>=':value>=amount,'<=':value<=amount,'==':value==amount,
+            '!=':value!=amount,'>':value>amount,'<':value<amount}[test]
+
+def validate_schedules(p):
+    items=p.get('schedules',[])
+    if not isinstance(items,list) or len(items)>20: raise ValueError('예약 설정 오류')
+    for item in items:
+        if not isinstance(item,dict) or item.get('kind') not in SCHEDULE_KINDS: raise ValueError('예약 설정 오류')
+        if type(item.get('enabled',True)) is not bool: raise ValueError('예약 설정 오류')
+        if item['kind']=='daily':
+            at=item.get('time')
+            if not isinstance(at,str) or len(at)!=5 or at[2]!=':' or not (at[:2]+at[3:]).isdigit() \
+                    or int(at[:2])>23 or int(at[3:])>59:
+                raise ValueError('예약 시각 오류')
+        if item['kind']=='every':
+            minutes=item.get('minutes')
+            if type(minutes) is not int or not 1<=minutes<=1440: raise ValueError('예약 간격 오류')
 
 HEAVY_EVERY=2.0
+# Saver: a waiting step whose screen has not changed (outside spots that
+# always change, see stillness.py) for SAVER_AFTER seconds checks every
+# SAVER_INTERVAL and runs the background search at most every SAVER_RECOVERY.
+SAVER=True
+SAVER_AFTER=3.0
+SAVER_INTERVAL=.12
+SAVER_RECOVERY=1.0
+SAVER_HEAVY=8.0
+SAVER_FULL=2.0     # while saving, a full search still runs at least this often
+STILL_EVERY=.25
 DIRTY_TILES=True
+DIRTY_BYTES=60*1024*1024
 UI_TARGETS=True
 
 def step(kind):
@@ -27,11 +62,27 @@ def step(kind):
       events=[], watch='', watch_timing='during',watch_apply='action',watch_action='break',
       image_mode='wait',image_action='click',button='left',clicks=1,interval=.1,text='',scroll=3,
       color_match=True, window=None, window_scope=False, alternates=[], anchor=None,
-      monitor=None, roi_rel=None, scope_auto=False, uia=None, context=None)
+      monitor=None, roi_rel=None, scope_auto=False, uia=None, context=None,
+      var='횟수', op='add', amount=1, test='>=')
 
 def encode_image(im):
     buf=io.BytesIO(); im.convert('RGB').save(buf,format='PNG')
     return base64.b64encode(buf.getvalue()).decode('ascii')
+
+MAX_IMAGE_TEXT=48*1024*1024
+MAX_PROJECT_BYTES=512*1024*1024
+BACKUPS=3
+
+def image_size(data):
+    """(width, height) read from the image header, before any pixels are
+    decoded: a shared project cannot make the app unpack a huge image."""
+    if not isinstance(data,str) or len(data)>MAX_IMAGE_TEXT:
+        raise ValueError('이미지 크기 오류')
+    try:
+        with Image.open(io.BytesIO(base64.b64decode(data,validate=True))) as im:
+            return im.size
+    except Exception as error:
+        raise ValueError('이미지를 읽을 수 없습니다.') from error
 
 def decode_image(data):
     return Image.open(io.BytesIO(base64.b64decode(data,validate=True))).convert('RGB')
@@ -42,6 +93,16 @@ def repeat_waits_for_image(step, continuous):
     return (step['kind'] in ('image','wait') and step['failure']=='stop'
             and not step['otherwise'] and (continuous or step.get('repeat_while_visible',False)))
 
+def step_images(s):
+    """Every image a step refers to: its target, watch image, other looks,
+    landmark and saved surroundings."""
+    found={s.get('image'),s.get('watch'),*s.get('alternates',[])}
+    for key in ('anchor','context'):
+        if isinstance(s.get(key),dict):
+            found.add(s[key].get('image'))
+    found.discard('');found.discard(None)
+    return found
+
 def walk(steps):
     for s in steps:
         yield s
@@ -50,6 +111,8 @@ def walk(steps):
 def validate(p,ready=True,*,on_legacy_motion=None):
     if p.get('format')!='ImageMacro' or p.get('version')!=1: raise ValueError('지원하지 않는 프로젝트 형식입니다.')
     validate_tabs(p)
+    if type(p.get('keep_learned',False)) is not bool:
+        raise ValueError('찾은 모양 저장 설정 오류')
     if type(p.get('repeat_on_reappear',False)) is not bool:
         raise ValueError('첫 이미지 재등장 설정 오류')
     count=p.get('workflow_repeats',1)
@@ -112,6 +175,12 @@ def validate(p,ready=True,*,on_legacy_motion=None):
                         or not isinstance(control.get('frac'),list) or len(control['frac'])!=4):
                     raise ValueError('화면 구성 정보 오류')
                 for v in control['frac']: number(v,-100,100)
+                if 'index' in control:
+                    if (type(control['index']) is not int or type(control.get('count')) is not int
+                            or not 0<=control['index']<control['count']<=40
+                            or not isinstance(control.get('parent',''),str) or len(control.get('parent',''))>80):
+                        raise ValueError('화면 구성 정보 오류')
+                if not isinstance(control.get('web',False),bool): raise ValueError('화면 구성 정보 오류')
             if s.get('roi_rel') is not None:
                 if not isinstance(s['roi_rel'],list) or len(s['roi_rel'])!=4: raise ValueError('영역 형식 오류')
                 for v in s['roi_rel'][:2]: number(v,-30000,30000)
@@ -131,12 +200,16 @@ def validate(p,ready=True,*,on_legacy_motion=None):
                     raise ValueError('기준점 설정 오류')
                 number(anchor.get('dx',0),-30000,30000); number(anchor.get('dy',0),-30000,30000)
             if s['button'] not in MOUSE_BUTTON_LABELS:raise ValueError('마우스 버튼 오류')
+            if (not isinstance(s['var'],str) or not 1<=len(s['var'].strip())<=40 or s['op'] not in VALUE_OPS
+                    or s['test'] not in VALUE_TESTS or type(s['amount']) is not int or abs(s['amount'])>10**9):
+                raise ValueError('값 설정 오류')
             number(s['clicks'],1,100);number(s['interval'],0,60)
             if ready and s['kind'] in ('image','wait','find','condition') and s['enabled'] and s['image'] not in p['images']: raise ValueError(s['name']+': 이미지를 선택하세요.')
             if ready and s['kind']=='click' and not s['source']: raise ValueError('클릭할 인식 단계를 연결하세요.')
             if s['watch'] and s['watch'] not in p['images']: raise ValueError('감시 이미지 누락')
             if s['kind'] in ('break','continue') and not loops: raise ValueError('반복 밖에 탈출/다음 반복 단계가 있습니다.')
             visit(s['children'],depth+1,loops+(s['kind']=='loop')); visit(s['otherwise'],depth+1,loops)
+    validate_schedules(p)
     all_steps = [stage for index in range(tab_count(p)) for stage in tab_steps(p,index)]
     for index in range(tab_count(p)):
         visit(tab_steps(p,index))
@@ -144,9 +217,10 @@ def validate(p,ready=True,*,on_legacy_motion=None):
     for uid,asset in p['images'].items():
         asset.pop('motion_mask',None)
         number(asset.get('dpi',96),48,768)
-        im=decode_image(asset['data'])
-        sizes[uid] = im.size
-        if min(im.size)<4 or max(im.size)>8000: raise ValueError('이미지 크기 오류')
+        size=image_size(asset.get('data'))
+        if min(size)<4 or max(size)>8000: raise ValueError('이미지 크기 오류')
+        decode_image(asset['data'])
+        sizes[uid] = size
     # v1/v2 assigned the template crop itself as a search region. Keep a backup
     # and repair only that exact legacy signature; explicit user scopes survive.
     for s in walk(all_steps):
@@ -159,12 +233,33 @@ def validate(p,ready=True,*,on_legacy_motion=None):
         on_legacy_motion(converted)
     return p
 
+def backups(path):
+    """Earlier saved versions of a project, newest first."""
+    path=Path(path)
+    return [b for b in (path.with_name(f'{path.name}.bak{i}') for i in range(1,BACKUPS+1)) if b.is_file()]
+
 def save(p,path):
+    """Write atomically and keep the previous BACKUPS versions as
+    <name>.bak1 (newest) ... <name>.bak3."""
     validate(p,ready=False); path=Path(path); temp=path.with_suffix(path.suffix+'.tmp')
-    temp.write_text(json.dumps(p,ensure_ascii=False,indent=2),encoding='utf-8'); temp.replace(path)
+    temp.write_text(json.dumps(p,ensure_ascii=False,indent=2),encoding='utf-8')
+    if path.is_file():
+        try:
+            for i in range(BACKUPS,1,-1):
+                older=path.with_name(f'{path.name}.bak{i-1}')
+                if older.is_file():
+                    older.replace(path.with_name(f'{path.name}.bak{i}'))
+            import shutil
+            shutil.copy2(path,path.with_name(f'{path.name}.bak1'))
+        except OSError:
+            pass  # a backup that cannot be written never blocks saving
+    temp.replace(path)
 
 def load(path,*,on_legacy_motion=None):
-    p=validate(json.loads(Path(path).read_text(encoding='utf-8')),ready=False,
+    path=Path(path)
+    if path.stat().st_size>MAX_PROJECT_BYTES:
+        raise ValueError('프로젝트 파일이 너무 큽니다.')
+    p=validate(json.loads(path.read_text(encoding='utf-8')),ready=False,
                on_legacy_motion=on_legacy_motion)
     for index in range(tab_count(p)):
         for s in walk(tab_steps(p,index)):
@@ -227,7 +322,11 @@ class Runner(Workflow):
         self.probe_cache=threading.local()
         self.recovery_thread=None
         self.heavy_at={}
+        self.still_since={}
+        self.learned_images={}
         self.learned={}
+        self.pressed=[]
+        self.values={}
         self.layout=None
         self.ui_finder=None
         self.scope_override=set()
@@ -345,7 +444,8 @@ class Runner(Workflow):
         """Remember how the target actually looks on this screen when it was
         found by a slower, tolerant path (another size, the label's text...).
         Later searches in this run compare those pixels exactly first.
-        Kept in memory only; the project is not changed."""
+        Kept in memory; the editor adds them to the step as other looks only
+        when the project's '찾은 모양 저장' option is on."""
         method=r.get('method')
         if not self.native_capture or s.get('anchor') or not r.get('box'):
             return
@@ -363,6 +463,9 @@ class Runner(Workflow):
             return
         seen=self.learned.setdefault(s['id'],[])
         key=f'learned:{s["id"]}:{len(seen)}'
+        self.learned_images[key]=(s['id'],image,r.get('dpi',96))
+        if len(self.learned_images)>64:
+            self.learned_images.pop(next(iter(self.learned_images)))
         self.templates[key]=Model(image)
         self.p['images'][key]=dict(name='learned',dpi=r.get('dpi',96))
         seen.append(key)
@@ -526,12 +629,34 @@ class Runner(Workflow):
         if r is None:
             r=search_regions(frame,template,regions,origin,*args,**options)
         if empty(r):
-            if key not in store and len(store)>=6:
-                store.pop(next(iter(store)))
+            store.pop(key,None)
             store[key]=(pixels,r.copy())
+            # Keep at most DIRTY_BYTES of remembered screens per search thread
+            # (screens shared by several keys count once); the newest stays.
+            while len(store)>1:
+                arrays={id(v[0]):v[0].nbytes for v in store.values()}
+                if sum(arrays.values())<=DIRTY_BYTES:
+                    break
+                store.pop(next(iter(store)))
         else:
             store.pop(key,None)
         return r
+
+    def note_change(self,sid,changed):
+        """Track, per step, since when its screen has been still."""
+        if changed is None:
+            return
+        if changed:
+            self.still_since.pop(sid,None)
+        else:
+            self.still_since.setdefault(sid,time.monotonic())
+
+    def saving(self,sid):
+        since=self.still_since.get(sid)
+        return SAVER and since is not None and time.monotonic()-since>=SAVER_AFTER
+
+    def poll_interval(self,sid,base):
+        return max(base,SAVER_INTERVAL) if self.saving(sid) else base
 
     def confirm_target(self, s, previous):
         if previous.get('method')=='uia':
@@ -599,8 +724,12 @@ class Runner(Workflow):
     def check(self,monitor=True):
         if self.cancel.is_set(): raise Halt()
         pause_start=time.monotonic()
-        while self.paused.is_set():
-            if self.cancel.wait(.05): raise Halt()
+        if self.paused.is_set():
+            # Nothing stays pressed while paused; it is pressed again on resume.
+            held=self.suspend_inputs()
+            while self.paused.is_set():
+                if self.cancel.wait(.05): raise Halt()
+            self.resume_inputs(held)
         self.paused_time+=time.monotonic()-pause_start
         if monitor and self.watch_thread is None:
             self.observe_routes()
@@ -632,6 +761,67 @@ class Runner(Workflow):
         for w in self.watches:
             if w['latched'] and w['s']['watch_apply']=='action': raise Flow(w['s']['watch_action'],w['s']['id'])
 
+    def press(self,kind,name,down):
+        """Send one key or mouse button change and keep track of what is held."""
+        token=(kind,name)
+        if self.output:
+            self.output('raw',kind,name,down)
+        else:
+            inp=self.input
+            if kind=='key':
+                inp.key(name,down)
+            else:
+                inp.mouse_button(getattr(inp.buttons,name),down)
+        if down:
+            if token not in self.pressed:
+                self.pressed.append(token)
+        elif token in self.pressed:
+            self.pressed.remove(token)
+
+    def release_pressed(self,tokens):
+        """Let go of keys or buttons held by an action, if still held
+        (a pause may already have released them)."""
+        first=None
+        for kind,name in tokens:
+            if (kind,name) in self.pressed:
+                try:
+                    self.press(kind,name,False)
+                except Exception as error:
+                    first=first or error
+        if first is not None:
+            raise first
+
+    def suspend_inputs(self):
+        if not self.pressed:
+            return None
+        position=None
+        if not self.output and any(kind=='button' for kind,_ in self.pressed):
+            try:
+                position=tuple(self.input.mouse.position)
+            except Exception:
+                position=None
+        held=list(self.pressed)
+        for kind,name in reversed(held):
+            try:
+                self.press(kind,name,False)
+            except Exception as error:
+                self.emit('log',f'일시정지 중 입력 해제 실패 · {report("일시정지 해제",error)}')
+        self.emit('log','일시정지 · 누르고 있던 키와 버튼을 뗐습니다')
+        return held,position
+
+    def resume_inputs(self,state):
+        if not state:
+            return
+        held,position=state
+        if position is not None:
+            try:
+                self.input.move_to(*position)
+            except Exception:
+                pass
+        for kind,name in held:
+            self.press(kind,name,True)
+        self.emit('log','계속 · 떼었던 키와 버튼을 다시 눌렀습니다')
+
     def wait_for_pointer_target(self,x,y):
         if self.editor_at is None or not self.editor_at(x,y):
             return False
@@ -649,6 +839,25 @@ class Runner(Workflow):
         self.check(False)
         return self.input_gate.turn(self.cancel) if self.input_gate else nullcontext()
 
+    def guard_elevated(self,kind,args):
+        """Stop with a clear reason instead of sending input that Windows
+        would drop: the receiving window runs as administrator."""
+        import elevation
+        from automation_errors import ElevatedWindow
+        try:
+            if kind in ('click','configured_click','drag'):
+                blocked=elevation.higher_at(*args[:2])
+            elif kind=='event' and 'x' in args[0] and 'y' in args[0] and not args[0].get('anchor'):
+                blocked=elevation.higher_at(args[0]['x'],args[0]['y'])
+            elif kind in ('key','hold','text') or (kind=='event' and args[0]['type']=='key'):
+                blocked=elevation.higher_focus()
+            else:
+                blocked=False
+        except (OSError,ValueError,KeyError,TypeError):
+            blocked=False
+        if blocked:
+            raise ElevatedWindow(f'관리자 권한 창 · {kind}')
+
     def send(self,kind,*args,revalidate=None,retry_pointer=None):
         with self.input_turn():
             self.send_input(kind,*args,revalidate=revalidate,retry_pointer=retry_pointer)
@@ -660,6 +869,7 @@ class Runner(Workflow):
         if kind=='configured_click' and self.input_gate and revalidate is not None:
             args=(*revalidate(),*args[2:])
         if self.output: self.output(kind,*args); return
+        self.guard_elevated(kind,args)
         from desktop import Input
         if not hasattr(self,'input'):self.input=Input()
         inp=self.input
@@ -684,7 +894,7 @@ class Runner(Workflow):
                     except PointerMoved as error:
                         if retry_pointer is None:
                             raise
-                        self.report_wait(retry_pointer,0,'moved',str(error))
+                        self.report_wait(retry_pointer,0,'moved',public_message(error))
                         self.sleep(.10)
                         x,y=revalidate()
                     else:
@@ -695,20 +905,25 @@ class Runner(Workflow):
             x,y,x2,y2,duration=args
             self.wait_for_pointer_target(x,y)
             inp.mouse.position=(x,y)
-            inp.mouse_button(inp.buttons.left,True)
+            self.press('button','left',True)
             try:
                 for i in range(1,61):self.sleep(duration/60);inp.mouse.position=(round(x+(x2-x)*i/60),round(y+(y2-y)*i/60))
-            finally:inp.mouse_button(inp.buttons.left,False)
+            finally:self.release_pressed([('button','left')])
             return
         if kind in ('key','hold'):
             keys=args[0].split('+')
             try:
-                for key in keys:inp.key(key,True)
+                for key in keys:self.press('key',key,True)
                 if kind=='hold':self.sleep(args[1])
             finally:
-                for key in reversed(keys):inp.key(key,False)
+                self.release_pressed([('key',key) for key in reversed(keys)])
             return
-        if kind=='text':inp.keys.type(args[0]);return
+        if kind=='text':
+            # One character at a time, so stop and pause take effect mid-text.
+            for character in args[0]:
+                self.check(False)
+                inp.keys.type(character)
+            return
         if kind=='scroll':
             self.wait_for_pointer_target(*inp.mouse.position)
             inp.mouse.scroll(0,args[0]);return
@@ -729,7 +944,7 @@ class Runner(Workflow):
             elif e['type']=='scroll':
                 self.wait_for_pointer_target(*inp.mouse.position)
             if e['type']=='mouse':
-                inp.mouse_button(getattr(inp.buttons,e['button']), e['down'])
+                self.press('button',e['button'],e['down'])
             elif e['type']=='scroll':inp.mouse.scroll(e.get('dx',0),e['dy'])
             elif e['type']=='key':
                 if e.get('target') and (e['down'] or ('key',e['key']) not in self.gesture_held):
@@ -740,7 +955,7 @@ class Runner(Workflow):
                     mode=e['korean_mode']
                     if not restore_korean_mode(mode) and mode:
                         raise RuntimeError('대상 창에서 한글 입력 모드를 사용할 수 없습니다.')
-                inp.key(f'vk:{e["vk"]}' if 'vk' in e else e['key'],e['down'])
+                self.press('key',f'vk:{e["vk"]}' if 'vk' in e else e['key'],e['down'])
             return
     def replay_events(self,events,step_id=None):
         turn=ExitStack()
@@ -765,14 +980,14 @@ class Runner(Workflow):
                         if not repeating or step_id is None:
                             raise
                         if self.gesture_held:
-                            self.emit('log',f'대상 창이 가려져 진행 중이던 녹화 동작을 중단했습니다. · {error}')
+                            self.emit('log',f'대상 창이 가려져 진행 중이던 녹화 동작을 중단했습니다. · {public_message(error)}')
                             return False
                         turn.close()
                         now=time.monotonic()
                         if wait_started is None:
                             wait_started=now
-                            self.emit('log',f'대상 창 대기 · {error}')
-                        self.report_wait(step_id,int(now-wait_started),'target_unavailable',str(error))
+                            self.emit('log',f'대상 창 대기 · {public_message(error)}')
+                        self.report_wait(step_id,int(now-wait_started),'target_unavailable',public_message(error))
                         self.sleep(.15)
                 if e['type'] in ('mouse','key'):
                     token=(e['type'],e.get('button',e.get('key')))
@@ -838,8 +1053,15 @@ class Runner(Workflow):
         recovery_frame=None
         light_frame=None
         outage_started=None
+        from stillness import Stillness
+        stillness=Stillness()
+        still_checked=0.
+        full_at=0.
+        last_empty=None
+        self.still_since.pop(s['id'],None)
         while True:
             started=time.monotonic()
+            glanced=False
             paused=self.paused_time
             self.check()
             if self.paused_time!=paused:
@@ -859,11 +1081,27 @@ class Runner(Workflow):
                         px,py=candidate['point']
                         r=dict(candidate,point=point,box=(x+point[0]-px,y+point[1]-py,w,h))
                     else:
-                        if runtime_capture is not None:
-                            r=self.probe(s,budget=budget,quick=quick,runtime_capture=runtime_capture)
-                        else:
-                            r=self.probe(s,budget=budget,quick=quick)
-                    if quick and recovery_stop and not r['found'] and checks>=2 and started>=next_recovery and (
+                        r=None
+                        if (last_empty is not None and self.saving(s['id'])
+                                and started-full_at<SAVER_FULL and not recovered):
+                            # Saver: one cheap look at the screen; nothing new
+                            # outside the always-changing spots -> same answer.
+                            glance=self.capture(None)
+                            glanced=True
+                            changed=stillness.update(glance)
+                            still_checked=time.monotonic()
+                            self.note_change(s['id'],changed)
+                            if changed is False:
+                                r=dict(last_empty)
+                        if r is None:
+                            glanced=False
+                            if runtime_capture is not None:
+                                r=self.probe(s,budget=budget,quick=quick,runtime_capture=runtime_capture)
+                            else:
+                                r=self.probe(s,budget=budget,quick=quick)
+                            full_at=time.monotonic()
+                            last_empty=None if r['found'] else dict(r)
+                    if quick and recovery_stop and not glanced and not r['found'] and checks>=2 and started>=next_recovery and (
                             self.recovery_thread is None or not self.recovery_thread.is_alive()):
                         frame = self.last_frame
                         # The last, most expensive rescue pass runs at most every
@@ -871,7 +1109,8 @@ class Runner(Workflow):
                         # (blurred or tiny icons), and waiting screens otherwise
                         # spend most of their CPU there. An unchanged screen that
                         # only had the light pass still gets the heavy one.
-                        due=time.monotonic()-self.heavy_at.get(s['id'],-1e9)>=HEAVY_EVERY
+                        every=SAVER_HEAVY if self.saving(s['id']) else HEAVY_EVERY
+                        due=time.monotonic()-self.heavy_at.get(s['id'],-1e9)>=every
                         if (runtime_capture is None or frame is None or frame is not recovery_frame
                                 or (due and light_frame is frame)):
                             recovery_frame = frame
@@ -886,11 +1125,11 @@ class Runner(Workflow):
                             try:
                                 worker.start()
                             except (OSError,RuntimeError) as error:
-                                self.emit('log',f'백그라운드 검색 시작 실패 · 일반 검색으로 계속 · {error}')
+                                self.emit('log',f'백그라운드 검색 시작 실패 · 일반 검색으로 계속 · {report("백그라운드 검색",error)}')
                                 recovery_stop=None
                             else:
                                 self.recovery_thread=worker
-                        next_recovery=time.monotonic()+.18
+                        next_recovery=time.monotonic()+(SAVER_RECOVERY if self.saving(s['id']) else .18)
                 else:
                     x,y,w,h=previous['box']
                     px,py=previous['point']
@@ -901,19 +1140,27 @@ class Runner(Workflow):
                     self.last_frame=None
                     if outage_started is None:
                         outage_started=time.monotonic()
-                        self.emit('log',f'{s["name"]} · 화면 읽기 중단 · {error}')
+                        self.emit('log',f'{s["name"]} · 화면 읽기 중단 · {report("화면 읽기",error)}')
                     self.report_wait(s['id'],int(time.monotonic()-outage_started),
-                                     'target_unavailable' if isinstance(error,WindowMissing) else 'capture_error',str(error))
+                                     'target_unavailable' if isinstance(error,WindowMissing) else 'capture_error',public_message(error))
                     self.sleep(.10)
                     continue
                 if once or not s.get('wait_forever'):
                     raise
                 self.last_frame=None
-                r=dict(found=False,status='capture_error',point=None,reason=str(error),score=0.)
+                r=dict(found=False,status='capture_error',point=None,reason=public_message(error),score=0.)
             if outage_started is not None:
                 self.emit('log',f'{s["name"]} · 화면 읽기 복구')
                 outage_started=None
             checks+=1
+            now=time.monotonic()
+            if not glanced and self.last_frame is not None and now-still_checked>=STILL_EVERY:
+                still_checked=now
+                changed=stillness.update(self.last_frame)
+                saving=self.saving(s['id'])
+                self.note_change(s['id'],changed)
+                if saving and changed:
+                    next_recovery=now  # the screen moved again: search fully at once
             status=r.get('status')
             if once and status in ('ambiguous','insufficient','incomplete','capture_error'):
                 raise RuntimeError(public_failure(status))
@@ -930,7 +1177,7 @@ class Runner(Workflow):
                 return r
             budget=min(8,budget*2) if status=='incomplete' and not quick and checks>2 else 1
             self.report_wait(s['id'],round(elapsed),status,r['reason'])
-            interval = .010 if recovery_stop is not None else .045
+            interval = self.poll_interval(s['id'],.010 if recovery_stop is not None else .045)
             self.sleep(max(0,interval-(time.monotonic()-started)))
             elapsed+=time.monotonic()-started-(self.paused_time-paused)
             if not retry_missing and not s.get('wait_forever') and elapsed>=s['timeout']:
@@ -1195,6 +1442,16 @@ class Runner(Workflow):
                 elif k=='text':self.send('text',s['text'])
                 elif k=='scroll':self.send('scroll',s['scroll'])
                 elif k=='delay': self.sleep(s['seconds'])
+                elif k=='value_set':
+                    name=s['var'].strip()
+                    old=self.values.get(name,0)
+                    self.values[name]=s['amount'] if s['op']=='set' else old+s['amount']
+                    self.emit('log',f'{name} = {self.values[name]}')
+                elif k=='value_if':
+                    name=s['var'].strip()
+                    holds=value_holds(self.values.get(name,0),s['test'],s['amount'])
+                    self.emit('log',f'{name} {self.values.get(name,0)} · {s["amount"]} {VALUE_TESTS[s["test"]]} · {"맞음" if holds else "아님"}')
+                    self.execute(s['children'] if holds else s['otherwise'])
                 elif k=='record':
                     if self.replay_events(s['events'],s['id']) is False:
                         self.in_action=False
@@ -1214,8 +1471,9 @@ class Runner(Workflow):
                 raise
             except Exception as e:
                 self.in_action=False
-                self.emit('step_error',(s['id'],str(e)))
-                self.emit('log',s['name']+' · 오류: '+str(e))
+                said=report(f'{s["name"]} 단계 ({k})',e)
+                self.emit('step_error',(s['id'],said))
+                self.emit('log',s['name']+' · 오류: '+said)
                 if s['failure']=='stop': raise
     def loop(self,s):
         w=dict(s=s,hits=0,latched=False)
@@ -1236,7 +1494,7 @@ class Runner(Workflow):
                             except CaptureError as error:
                                 if not self.continuous:
                                     raise
-                                self.report_wait(s['id'],0,'capture_error',str(error))
+                                self.report_wait(s['id'],0,'capture_error',public_message(error))
                                 self.sleep(.10)
                     if w['latched']: raise Flow(s['watch_action'],s['id'])
                 except Flow as f:
@@ -1255,7 +1513,7 @@ class Runner(Workflow):
             self.execute_workflow()
             self.emit('state','완료')
         except Halt: self.emit('state','정지됨')
-        except Exception as e: self.emit('log',str(e)); self.emit('state','오류')
+        except Exception as e: self.emit('log',report('실행',e)); self.emit('state','오류')
         finally:
             self.watch_stop.set()
             if self.watch_thread:
@@ -1269,6 +1527,6 @@ class Runner(Workflow):
                 if not self.output and hasattr(self,'input'):
                     self.input.release()
             except Exception as error:
-                self.emit('log',f'입력 정리 중 오류 · {error}')
+                self.emit('log',f'입력 정리 중 오류 · {report("입력 정리",error)}')
             finally:
                 self.emit('done',None)

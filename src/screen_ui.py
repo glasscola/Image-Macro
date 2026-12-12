@@ -10,6 +10,7 @@ from PIL import ImageTk
 import desktop
 from selection_capture import capture_visible_desktop
 from automation_errors import TargetUnavailable
+from error_report import report
 
 user = ctypes.windll.user32
 user.GetAncestor.argtypes = [win.HWND, win.UINT]
@@ -187,7 +188,7 @@ def select_screen(app, mode, callback):
             frame = capture_visible_desktop((x, y, w, h), displays)
         except Exception as err:
             app.deiconify()
-            messagebox.showerror('화면 선택', str(err), parent=app)
+            messagebox.showerror('화면 선택', report('화면 선택', err), parent=app)
             return
         overlay = tk.Toplevel(app)
         overlay.withdraw()

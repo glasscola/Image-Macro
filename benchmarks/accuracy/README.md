@@ -1,4 +1,31 @@
-# Accuracy benchmark (2026-12-12, v60 to v62)
+# Accuracy benchmark (2026-12-12, v60 to v63)
+
+## v63 results
+
+v63 is a safety and features release; recognition is unchanged. Accuracy only had to hold.
+
+- Synthetic sets (desktop, computation only): 312 / 299 / 298 of 330 = the release gate, 0 wrong-spot clicks, negatives clicked 0 / 0 / 2 (same as v62).
+- Laptop (2880x1800, 200 %), `laptop_check.py` 48 cases, same run: v62 38/48, v63 38/48, 0 wrong, 0 negatives clicked. (The v62 run on 2026-12-12 afternoon gave 36/48; the difference is run-to-run timing, both versions moved together.)
+- Laptop, `laptop_v63.py` (all on the laptop):
+
+| Check | Result |
+|---|---|
+| Unit tests (`test_*.py`, 218) | 218 pass |
+| Second start of the app | exits in 0.41 s, 1 process, 1 window |
+| F9 / F10 (editor's own listener, physical-key event) | F9 starts, F10 stops, run record written, value steps gave 42 |
+| Schedule "when the project opens" | ran 2.6 s after start |
+| Tray option, close | window hidden, app still running, a second start shows it |
+| Frozen window, control lookup | gives up in 0.31-0.39 s, then skipped (0 ms) while still frozen |
+| Remembered screens, 12 areas | 4 kept, 62.2 MB (cap 63 MB, one screen 15.6 MB) |
+| Saver, waiting 20 s on a still screen (CPU, % of one core) | off 158 %, on 78 % |
+| Found after the target appears (after 8 s still), saver off / on | plain 0.68-1.14 / 0.64-0.67 s; blurred 1.02-1.07 / 1.02-1.28 s; other font 1.81-1.98 / 1.99-2.17 s |
+| Elevated Notepad | detected (normal Notepad not), click stopped before sending, 0.13 ms per check |
+| Resolution 2880x1800 -> 2560x1600 while waiting | found 0.59-0.78 s after it appeared, restored |
+| Edge page, 6 buttons/links incl. two rows of look-alike buttons | 6 of 6 registered and found at the same place, 12-21 ms (`diag3`, run alone) |
+
+- Edge in the combined tool run: the unit tests run first in the same process leave threads busy; lookups then pass 0.3 s and fall back to the image search (no wrong place). Run alone they are 12-21 ms.
+- Windows injected keys never reach the hotkeys (pynput ignores injected events by design, so a macro's own keystrokes cannot trigger F9/F10); the hotkey check therefore hands the listener a physical-key event.
+- Not adopted: Windows dirty rectangles (DXGI). Our own comparison costs 7.7-16.7 ms for a whole 2880x1800 frame; a second capture path is not worth the risk. "Confirm at the moment it appears" (precise pass on a change): no gain for light-pass targets, one trial 10 s slower (the precise pass blocked the light one); the three set-1 cases only the precise pass finds are not found at the laptop's full-screen scale either way. Removed.
 
 ## v62 results
 

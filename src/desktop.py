@@ -3,7 +3,7 @@ import ctypes
 from ctypes import wintypes as win
 from functools import lru_cache
 from PIL import ImageGrab
-from automation_errors import CaptureError, PointerMoved
+from automation_errors import CaptureError, InputBlocked, PointerMoved
 
 MOUSE_BUTTON_LABELS = {
     'left': '왼쪽', 'right': '오른쪽', 'middle': '가운데',
@@ -108,7 +108,7 @@ class Input:
             return
         user32=ctypes.WinDLL('user32',use_last_error=True)
         if not user32.SetCursorPos(x,y):
-            raise RuntimeError(f'Windows에서 커서 이동 실패 (오류 {ctypes.get_last_error()})')
+            raise InputBlocked(f'커서 이동 실패 · Windows 오류 {ctypes.get_last_error()}')
         current=self.mouse.position
         if current!=(x,y):
             raise PointerMoved(f'마우스 위치 변경 · 요청 {(x,y)}, 실제 {current}')
@@ -139,7 +139,7 @@ class Input:
             if sent and len(states)>1:
                 if user32.SendInput(1,ctypes.byref(items[1]),ctypes.sizeof(Event)):
                     self.held_buttons.discard(button)
-            raise RuntimeError(f'Windows 클릭 입력 전달 실패 ({sent}/{len(states)})')
+            raise InputBlocked(f'클릭 입력 전달 실패 · {sent}/{len(states)}')
 
     def click_at(self,x,y,button):
         self.move_to(x,y)

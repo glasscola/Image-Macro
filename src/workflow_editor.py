@@ -45,6 +45,8 @@ class WorkflowEditor:
         add('키·단축키 누르기', lambda: self.key_dialog(at=at))
         add('글자 입력', lambda: self.text_dialog(at=at))
         add('잠시 기다리기', lambda: self.add_delay(at))
+        add('값 바꾸기', lambda: self.value_dialog('value_set', at=at))
+        add('값 조건', lambda: self.value_dialog('value_if', at=at))
         wrap_controls(inputs,controls)
         if host is not self.next_stage:
             self.after_idle(lambda: self.reveal_widget(panel) if panel.winfo_exists() else None)
@@ -64,6 +66,62 @@ class WorkflowEditor:
             step = core.step('delay')
             step['seconds'] = seconds
             self.insert(step, at)
+
+    def value_dialog(self, kind, at=None, replace=None):
+        """Set/add a named number, or run steps only while it meets a test.
+        Values start at 0 for every run and are shared by the whole tab."""
+        from tkinter import ttk
+        s = replace or core.step(kind)
+        win = self.dialog(core.KINDS[kind])
+        body = tk.Frame(win, padx=16, pady=14)
+        body.pack(fill='both', expand=True)
+        tk.Label(body, text='값 이름').grid(row=0, column=0, sticky='w')
+        name = tk.StringVar(value=s['var'])
+        tk.Entry(body, textvariable=name, width=16).grid(row=0, column=1, sticky='w', padx=8, pady=3)
+        if kind == 'value_set':
+            choice = tk.StringVar(value=s['op'])
+            labels = core.VALUE_OPS
+            tk.Label(body, text='방법').grid(row=1, column=0, sticky='w')
+        else:
+            choice = tk.StringVar(value=s['test'])
+            labels = core.VALUE_TESTS
+            tk.Label(body, text='조건').grid(row=1, column=0, sticky='w')
+        names = {label: key for key, label in labels.items()}
+        shown = tk.StringVar(value=labels[choice.get()])
+        ttk.Combobox(body, textvariable=shown, values=list(names), state='readonly', width=8).grid(
+            row=1, column=1, sticky='w', padx=8, pady=3)
+        tk.Label(body, text='숫자').grid(row=2, column=0, sticky='w')
+        amount = tk.StringVar(value=str(s['amount']))
+        tk.Entry(body, textvariable=amount, width=10).grid(row=2, column=1, sticky='w', padx=8, pady=3)
+        hint = ('같은 이름의 값은 실행마다 0에서 시작합니다. 더하기에 음수를 쓰면 뺍니다.' if kind == 'value_set'
+                else '조건이 맞으면 안쪽 단계를, 아니면 "아닐 때" 단계를 실행합니다.')
+        tk.Label(body, text=hint, fg='#566981', wraplength=330, justify='left').grid(
+            row=3, column=0, columnspan=2, sticky='w', pady=(6, 0))
+        note = tk.Label(body, text='', fg='#a92743')
+        note.grid(row=4, column=0, columnspan=2, sticky='w')
+
+        def done():
+            label = name.get().strip()
+            try:
+                number = int(amount.get().strip())
+            except ValueError:
+                number = None
+            if not 1 <= len(label) <= 40 or number is None or abs(number) > 10**9:
+                note.configure(text='이름은 1~40자, 숫자는 정수로 적어 주세요.')
+                return
+            values = dict(var=label, amount=number)
+            values['op' if kind == 'value_set' else 'test'] = names[shown.get()]
+            win.destroy()
+            if replace:
+                self.change(replace, **values)
+            else:
+                s.update(values)
+                self.insert(s, at)
+
+        row = tk.Frame(body)
+        row.grid(row=5, column=0, columnspan=2, sticky='e', pady=(10, 0))
+        self.button(row, '취소', win.destroy).pack(side='right')
+        self.button(row, '확인', done, True).pack(side='right', padx=(0, 8))
 
     def add_detected_click(self, owner):
         step = core.step('click')

@@ -6,6 +6,7 @@ except AttributeError:
     pass
 
 import copy
+import os
 from pathlib import Path
 import queue
 import sys
@@ -16,16 +17,17 @@ from tkinter import filedialog, messagebox, simpledialog
 import uuid
 
 from PIL import Image, ImageDraw, ImageGrab, ImageOps, ImageTk
-from pynput import keyboard
 from tkinterdnd2 import DND_FILES, TkinterDnD
 
 import core
+from error_report import log_error, public_message, report
 from editor_menu import open_editor_menu
 from image_files import load_image
 import desktop
 
 # Leave CPU time for the input executor while a watch runs.
-core.cv2.setNumThreads(2)
+import cv2
+cv2.setNumThreads(2)
 from recording import Recorder
 from screen_ui import select_screen, exclude, root_window_at, user
 from imacro_flow import validate_flow
@@ -33,8 +35,10 @@ from workflow_editor import WorkflowEditor
 from macro_tabs import MAX_TABS, tab_count, tab_name, tab_project, tab_steps
 from parallel_run import ParallelRun
 from tab_editor import TabEditor
+from app_extras import AppExtras
 
-APP_TITLE='Image Macro v62'
+APP_TITLE='Image Macro v63'
+CLOSE_WAIT=3.0
 BG='#f0f4f9'
 WHITE='#ffffff'
 INK='#14253b'
@@ -45,13 +49,16 @@ FONT='맑은 고딕'
 NAMES={'point':'클릭','drag':'드래그','key':'키 누르기','hold':'길게 누르기',
        'text':'글자 입력','scroll':'스크롤','image':'나타나면 클릭','wait':'나타날 때까지 기다리기',
        'find':'화면에서 찾기','condition':'보이는지 확인','break':'이 반복 종료','continue':'다음 반복으로',
-       'stop':'실행 종료','record':'녹화','delay':'대기','click':'찾은 곳 클릭','loop':'반복'}
+       'stop':'실행 종료','record':'녹화','delay':'대기','click':'찾은 곳 클릭','loop':'반복',
+       'value_set':'값 바꾸기','value_if':'값 조건'}
 COLORS={'running':('#eaf0ff',BLUE),'done':(WHITE,'#166a50'),
         'error':('#fff0f0','#a92743'),'paused':('#fff5df','#855510'),
         'stopped':('#f2f4f7',MUTED)}
 
 
-class App(TabEditor,WorkflowEditor,TkinterDnD.Tk):
+class App(AppExtras,TabEditor,WorkflowEditor,TkinterDnD.Tk):
+    APP_VERSION='v63'
+
     def __init__(self,path=None):
         super().__init__()
         self.title(APP_TITLE)
@@ -82,21 +89,18 @@ class App(TabEditor,WorkflowEditor,TkinterDnD.Tk):
         self.drag=None
         self.line=None
         self.hotkeys=None
+        self.load_settings()
         startup_errors=[]
         try:
             if icon.is_file():
                 self.iconbitmap(default=str(icon))
         except (OSError,tk.TclError) as error:
-            startup_errors.append(f'창 아이콘 · {error}')
+            startup_errors.append(f'창 아이콘 · {report("창 아이콘",error)}')
         self.build()
         try:
-            listener=keyboard.GlobalHotKeys({
-                '<f7>':lambda:self.queue.put(('record_end_request',None)),
-                '<f10>':lambda:self.queue.put(('stop','F10 단축키'))})
-            listener.start()
-            self.hotkeys=listener
+            self.start_hotkeys()
         except (OSError,RuntimeError) as error:
-            startup_errors.append(f'전역 단축키 · {error}')
+            startup_errors.append(f'전역 단축키 · {report("전역 단축키",error)}')
         self.after(30,self.poll)
         self.protocol('WM_DELETE_WINDOW',self.close)
         for key,fn in [('Control-s',self.save),('Control-o',self.open),
@@ -106,6 +110,9 @@ class App(TabEditor,WorkflowEditor,TkinterDnD.Tk):
         if path:
             self.read(Path(path))
         self.render()
+        if self.settings['tray_on_close'] or self.settings['hide_while_running']:
+            self.start_tray()
+        self.after(4000,self.check_update_later)
         if startup_errors:
             self.log.extend(startup_errors)
             self.status.configure(text='일부 보조 기능을 시작하지 못했습니다. 실행 기록을 확인하세요.')
@@ -172,7 +179,7 @@ class App(TabEditor,WorkflowEditor,TkinterDnD.Tk):
         foot=tk.Frame(self,bg=BG,padx=18,pady=6)
         foot.pack(fill='x',side='bottom',before=self.body)
         self.status_bar=foot
-        self.status=tk.Label(foot,bg=BG,fg=MUTED,anchor='w',text='준비')
+        self.status=tk.Label(foot,bg=BG,fg=MUTED,anchor='w',text='준비',width=1)
         self.logs=self.button(foot,'실행 기록',self.show_log)
         self.logs.configure(padx=8,pady=3)
         self.logs.pack(side='right')
@@ -200,6 +207,13 @@ class App(TabEditor,WorkflowEditor,TkinterDnD.Tk):
                 ('프로젝트 열기…',self.open,True,False),
                 ('저장',self.save,True,False),
                 ('다른 이름으로 저장…',lambda:self.save(True),True,False),
+                *self.recent_entries(),
+                ('예약 실행…',self.schedule_dialog,True,bool(self.project.get('schedules'))),
+                ('찾은 모양 프로젝트에 저장'+(' · 켜짐' if self.project.get('keep_learned') else ''),
+                 self.toggle_keep_learned,True,bool(self.project.get('keep_learned'))),
+                ('실행 기록 폴더 열기',self.open_run_folder,True,False),
+                ('설정…',self.settings_dialog,True,False),
+                ('새 버전 확인',lambda:self.check_update_later(True),True,False),
             ])
 
     def snapshot(self):
@@ -234,18 +248,38 @@ class App(TabEditor,WorkflowEditor,TkinterDnD.Tk):
 
     def read(self,path):
         converted=[]
+        recovered=None
         try:
             project=core.load(path,on_legacy_motion=converted.append)
         except Exception as e:
-            messagebox.showerror('작업을 열 수 없음',str(e),parent=self)
-            return
+            project=None
+            log_error('프로젝트 열기',e)
+            for backup in core.backups(path):
+                try:
+                    candidate=core.load(backup,on_legacy_motion=converted.append)
+                except Exception:
+                    continue
+                when=time.strftime('%Y-%m-%d %H:%M',time.localtime(backup.stat().st_mtime))
+                if messagebox.askyesno('작업을 열 수 없음',f'{public_message(e)}\n\n이전에 저장한 판({when})이 있습니다. 그 판으로 열까요?',parent=self):
+                    project,recovered=candidate,backup
+                break
+            if project is None:
+                messagebox.showerror('작업을 열 수 없음',public_message(e),parent=self)
+                return
         core.expand_image_clicks(project)
         had_flow=bool(project.pop('ranges',[]) or project.get('routes'))
         project.pop('routes',None)
         project.pop('repeat_enabled',None)
         self.project,self.path=project,path
         self.reset()
-        if converted:
+        self.remember_project(path)
+        self.schedule_marks.clear()
+        self.project_opened=True
+        if recovered:
+            self.dirty=True
+            self.update_header()
+            self.status.configure(text='이전에 저장한 판으로 열었습니다. 저장하면 현재 파일을 바꿉니다.')
+        elif converted:
             self.status.configure(text=f'이전 영상 대상 {converted[0]}개를 대표 정지 이미지로 열었습니다.')
         elif had_flow:
             self.status.configure(text='이전 흐름 설정은 해제되었습니다. 각 이미지 카드에서 반복을 켤 수 있습니다.')
@@ -287,23 +321,64 @@ class App(TabEditor,WorkflowEditor,TkinterDnD.Tk):
         try:
             core.save(self.project,path)
         except Exception as e:
-            messagebox.showerror('저장 실패',str(e),parent=self)
+            messagebox.showerror('저장 실패',report('저장',e),parent=self)
             return False
         self.path,self.dirty=path,False
         self.update_header()
+        self.remember_project(path)
         return True
 
     def close(self):
+        if self.settings['tray_on_close'] and not self.quitting and not self.runner and not self.recorder:
+            if self.hide_to_tray():
+                return
+        self.quitting=False
         if self.runner:
-            self.stop('창 닫기')
-            self.after(100,self.close)
-            return
+            started=getattr(self,'closing_since',None)
+            if started is None:
+                self.closing_since=started=time.monotonic()
+                self.stop('창 닫기')
+            if time.monotonic()-started<CLOSE_WAIT:
+                self.after(100,self.close)
+                return
+            # The run did not end (a program it waits on may be frozen):
+            # let go of every key and button, then close anyway.
+            self.release_run_inputs()
+            log_error('창 닫기',RuntimeError(f'실행이 {CLOSE_WAIT:g}초 안에 끝나지 않아 강제로 닫음'))
+            self.runner=None
+            self.forced_close=True
         if self.recorder:
             self.toggle_record()
             self.after(80,self.close)
             return
         if self.abandon():
+            self.save_settings()
+            self.stop_tray()
             self.destroy()
+            if getattr(self,'forced_close',False):
+                os._exit(0)  # worker threads of the stuck run would keep the process alive
+        else:
+            self.closing_since=None
+
+    def release_run_inputs(self):
+        runner=self.runner
+        runners=list(runner.runners.values()) if isinstance(runner,ParallelRun) else [runner]
+        for item in runners:
+            inp=getattr(item,'input',None)
+            if inp is not None:
+                try:
+                    inp.release()
+                except Exception as error:
+                    log_error('강제 종료 입력 정리',error)
+
+    def report_callback_exception(self,kind,error,trace):
+        """A failing button or timer: record it locally, tell the user briefly."""
+        error.__traceback__=trace
+        said=report('화면 동작',error)
+        try:
+            self.status.configure(text=said)
+        except tk.TclError:
+            pass
 
     def destroy(self):
         if self.destroying:
@@ -321,7 +396,7 @@ class App(TabEditor,WorkflowEditor,TkinterDnD.Tk):
         try:
             exclude(self,enabled)
         except (OSError,tk.TclError) as error:
-            self.event('log',f'편집기 캡처 제외 · {error}')
+            self.event('log',f'편집기 캡처 제외 · {report("캡처 제외",error)}')
 
     def locate(self,uid,items=None):
         if items is None:
@@ -391,7 +466,7 @@ class App(TabEditor,WorkflowEditor,TkinterDnD.Tk):
             text=f'{condition} → {self.top_numbers[next_step["id"]]+1:02} {name}'
         row=tk.Frame(self.list,bg=WHITE)
         row.pack(fill='x',padx=(42,12),pady=5)
-        summary=tk.Label(row,text=text,bg=WHITE,fg=MUTED,anchor='w',justify='left')
+        summary=tk.Label(row,text=text,bg=WHITE,fg=MUTED,anchor='w',justify='left',width=1)
         summary.pack(fill='x')
         summary.bind('<Configure>',lambda event:summary.configure(wraplength=max(90,event.width-4)))
         if next_step and next_step['kind']=='image' and step.get('repeat_while_visible'):
@@ -416,7 +491,7 @@ class App(TabEditor,WorkflowEditor,TkinterDnD.Tk):
         count = len(self.tab_steps)
         self.total.configure(text=f'{count}단계' if count else '')
         self.run_button.configure(state='normal' if self.editable() and self.runnable_tabs() else 'disabled')
-        self.record_button.configure(text='■  녹화 끝내기 · F7' if self.recorder else '●  녹화 시작',
+        self.record_button.configure(text=f'■  녹화 끝내기 · {self.hotkey_name("record_end")}' if self.recorder else '●  녹화 시작',
                                     state='disabled' if self.runner else 'normal')
         self.after_idle(self.layout_toolbar)
 
@@ -492,6 +567,12 @@ class App(TabEditor,WorkflowEditor,TkinterDnD.Tk):
             desc=image.get('name','원본 단계 확인')+' · '+desktop.MOUSE_BUTTON_LABELS[s['button']]+f' {s["clicks"]}회'
         elif kind=='delay':
             title=f'{s["seconds"]:g}초 대기'
+        elif kind=='value_set':
+            title=f'{s["var"]} {"= " if s["op"]=="set" else "+= "}{s["amount"]}'
+            desc='값 정하기' if s['op']=='set' else '값 더하기 (빼려면 음수)'
+        elif kind=='value_if':
+            title=f'{s["var"]} 값이 {s["amount"]} {core.VALUE_TESTS[s["test"]]}이면'
+            desc=f'맞을 때 {len(s["children"])}개 · 아닐 때 {len(s["otherwise"])}개'
         elif kind in ('condition','wait','find'):
             desc=asset.get('name','대상 없음')
         if s.get('before'):
@@ -565,7 +646,7 @@ class App(TabEditor,WorkflowEditor,TkinterDnD.Tk):
             number.grid(row=0,column=1,sticky='w')
             folded=uid in self.collapsed
             is_image=s['kind']=='image'
-            if s['kind'] in ('image','loop'):
+            if s['kind'] in ('image','loop','value_if'):
                 fold=self.button(row,'▸' if folded else '▾',lambda u=uid:self.toggle_fold(u))
                 fold.configure(width=2,padx=2,pady=1,highlightthickness=0)
                 fold.grid(row=0,column=0,padx=(0,5))
@@ -587,11 +668,13 @@ class App(TabEditor,WorkflowEditor,TkinterDnD.Tk):
             indicator=tk.Label(row,anchor='e',font=(FONT,9,'bold'))
             indicator.grid(row=1,column=4,columnspan=2,sticky='e',pady=(4,0))
             title,desc=self.caption(s)
+            # width=1: the label never asks for its own width, so wrapping
+            # follows the row and cannot feed back into it (endless resizing).
             label=tk.Label(row,text=title,anchor='w',justify='left',font=(FONT,11,'bold'),
-                           wraplength=260)
+                           wraplength=260,width=1)
             label.grid(row=0,column=3,sticky='ew')
             label.bind('<Configure>',lambda _=None,w=label:w.configure(wraplength=max(65,w.winfo_width()-4)))
-            sub=tk.Label(row,text=desc,anchor='w',justify='left',font=(FONT,9))
+            sub=tk.Label(row,text=desc,anchor='w',justify='left',font=(FONT,9),width=1)
             if desc:
                 sub.grid(row=1,column=1,columnspan=3,sticky='ew',pady=(4,0))
                 sub.bind('<Configure>',lambda _=None,w=sub:w.configure(wraplength=max(65,w.winfo_width()-4)))
@@ -628,19 +711,19 @@ class App(TabEditor,WorkflowEditor,TkinterDnD.Tk):
                 continue
             if s['children']:
                 self.render_rows(s['children'],depth+1)
-            if self.editable() and s['kind'] in ('image','loop'):
+            if self.editable() and s['kind'] in ('image','loop','value_if'):
                 self.action_footer(s,depth)
             if s['otherwise']:
-                tk.Label(self.list,text='못 찾았을 때',bg=WHITE,fg=MUTED,anchor='w').pack(
+                tk.Label(self.list,text='아닐 때' if s['kind']=='value_if' else '못 찾았을 때',bg=WHITE,fg=MUTED,anchor='w').pack(
                     fill='x',padx=25+(depth+1)*26,pady=(8,0))
                 self.render_rows(s['otherwise'],depth+1)
 
     def action_footer(self, step, depth):
         footer=tk.Frame(self.list,bg=WHITE,highlightthickness=0)
         footer.pack(fill='x',padx=(42+min(depth,4)*19,12),pady=(4,8))
-        if step['kind']=='loop':
+        if step['kind'] in ('loop','value_if'):
             at=(step['children'],len(step['children']))
-            self.button(footer,'＋ 반복 안에 단계 추가',lambda:self.show_picker(footer,at=at,stages=True)).pack(anchor='w')
+            self.button(footer,'＋ 반복 안에 단계 추가' if step['kind']=='loop' else '＋ 맞을 때 단계 추가',lambda:self.show_picker(footer,at=at,stages=True)).pack(anchor='w')
             return
         button=self.button(footer,'＋ 행동 추가',lambda:self.show_picker(footer,step))
         button.pack(anchor='w')
@@ -767,7 +850,7 @@ class App(TabEditor,WorkflowEditor,TkinterDnD.Tk):
             validate_flow(self.project)
         except ValueError as e:
             self.undo()
-            self.status.configure(text=str(e))
+            self.status.configure(text=public_message(e))
             return
         self.render()
 
@@ -782,7 +865,10 @@ class App(TabEditor,WorkflowEditor,TkinterDnD.Tk):
                          ('화면에서 드래그 그리기',lambda:self.pick_motion('drag',at=at)),
                          ('마우스 이동 위치 찍기',lambda:self.pick_motion('point_move',at=at)),
                          ('누를 키 지정',lambda:self.key_dialog(at=at)),
-                         ('문구 입력',lambda:self.text_dialog(at=at))]:
+                         ('문구 입력',lambda:self.text_dialog(at=at)),
+                         ('잠시 기다리기',lambda:self.add_delay(at)),
+                         ('값 바꾸기 (횟수 세기)',lambda:self.value_dialog('value_set',at=at)),
+                         ('값 조건',lambda:self.value_dialog('value_if',at=at))]:
             menu.add_command(label=label,command=fn)
         if button:
             x=button.winfo_rootx()
@@ -801,6 +887,9 @@ class App(TabEditor,WorkflowEditor,TkinterDnD.Tk):
         menu=tk.Menu(self,tearoff=0)
         menu.add_command(label='편집',command=lambda:self.details(s))
         menu.add_command(label='이 아래에 추가',command=lambda:self.add_menu(at=(items,i+1),x=x,y=y))
+        if s['kind']=='value_if':
+            menu.add_command(label='맞을 때 단계 추가',command=lambda:self.add_menu(at=(s['children'],len(s['children'])),x=x,y=y))
+            menu.add_command(label='아닐 때 단계 추가',command=lambda:self.add_menu(at=(s['otherwise'],len(s['otherwise'])),x=x,y=y))
         if s['kind']=='loop':
             menu.add_command(label='반복 안에 단계 추가',command=lambda:self.add_menu(at=(s['children'],len(s['children'])),x=x,y=y))
         if s['kind'] in ('image','condition'):
@@ -901,7 +990,7 @@ class App(TabEditor,WorkflowEditor,TkinterDnD.Tk):
             self.insert(s,at,snapshot=False)
             return s
         except Exception as e:
-            messagebox.showerror('이미지 추가',str(e),parent=self)
+            messagebox.showerror('이미지 추가',report('이미지 추가',e),parent=self)
 
     def default_scope(self,s,roi):
         """A new step searches the tab's chosen scope; without one, the
@@ -1138,7 +1227,7 @@ class App(TabEditor,WorkflowEditor,TkinterDnD.Tk):
                 if replace:
                     break
             except Exception as e:
-                messagebox.showerror('이미지 열기',str(e),parent=self)
+                messagebox.showerror('이미지 열기',report('이미지 열기',e),parent=self)
 
     def import_images(self,at=None,replace=None):
         if self.editable():
@@ -1170,7 +1259,7 @@ class App(TabEditor,WorkflowEditor,TkinterDnD.Tk):
         try:
             image=ImageGrab.grabclipboard()
         except OSError as e:
-            self.status.configure(text=str(e))
+            self.status.configure(text=report('클립보드 이미지',e))
             return
         if isinstance(image,Image.Image):
             self.add_image(image,'붙여넣은 이미지')
@@ -1330,6 +1419,8 @@ class App(TabEditor,WorkflowEditor,TkinterDnD.Tk):
             self.pick_motion(kind,replace=s)
         elif kind=='delay':
             self.edit_number(s,'seconds','기다릴 시간 (초)',0.,3600.)
+        elif kind in ('value_set','value_if'):
+            self.value_dialog(kind,replace=s)
         elif kind=='scroll':
             self.edit_number(s,'scroll','스크롤 양 (아래로는 음수)',-10000,10000,True)
         elif kind=='loop':
@@ -1599,7 +1690,7 @@ class App(TabEditor,WorkflowEditor,TkinterDnD.Tk):
             except (RuntimeError,OSError) as error:
                 self.deiconify()
                 editor.deiconify()
-                messagebox.showerror('위치 보기',str(error),parent=editor)
+                messagebox.showerror('위치 보기',report('위치 보기',error),parent=editor)
                 return
             self.deiconify()
             editor.deiconify()
@@ -1627,7 +1718,7 @@ class App(TabEditor,WorkflowEditor,TkinterDnD.Tk):
         dest=self.caption(owner)[0] if owner else '다음 단계'
         self.record_added=0
         self.recorder=Recorder(lambda *row:self.queue.put(('record_row',row)))
-        self.status.configure(text=f'●  {dest} · 녹화 중 · F7로 종료')
+        self.status.configure(text=f'●  {dest} · 녹화 중 · {self.hotkey_name("record_end")}로 종료')
         self.render()
         self.record_overlay=tk.Toplevel(self)
         self.record_overlay.title('Image Macro 녹화 중')
@@ -1637,7 +1728,7 @@ class App(TabEditor,WorkflowEditor,TkinterDnD.Tk):
         tk.Label(self.record_overlay,text=f'●  {dest} · 녹화 중',bg=WHITE,fg='#9d2740').pack(anchor='w')
         tk.Label(self.record_overlay,text='입력할 창이나 바탕화면을 선택한 뒤 키를 누르세요.',
                  bg=WHITE,fg='#344054').pack(anchor='w')
-        self.button(self.record_overlay,'녹화 끝내기 · F7',self.toggle_record).pack(anchor='e',pady=(4,0))
+        self.button(self.record_overlay,f'녹화 끝내기 · {self.hotkey_name("record_end")}',self.toggle_record).pack(anchor='e',pady=(4,0))
         self.record_overlay.protocol('WM_DELETE_WINDOW',self.toggle_record)
         self.iconify()
 
@@ -1692,7 +1783,7 @@ class App(TabEditor,WorkflowEditor,TkinterDnD.Tk):
             else:
                 self.runner=ParallelRun(source,indices,emit,**options)
         except Exception as e:
-            messagebox.showerror('실행 준비',str(e),parent=self)
+            messagebox.showerror('실행 준비',report('실행 준비',e),parent=self)
             return
         self.states.clear()
         self.iterations.clear()
@@ -1714,7 +1805,8 @@ class App(TabEditor,WorkflowEditor,TkinterDnD.Tk):
         self.render()
         try:
             self.update_capture_exclusion(True)
-            self.iconify()
+            if not (self.settings['hide_while_running'] and self.hide_to_tray()):
+                self.iconify()
             self.after(70,self.start_runner)
         except (OSError,RuntimeError,tk.TclError) as error:
             self.fail_run_start(error)
@@ -1740,7 +1832,7 @@ class App(TabEditor,WorkflowEditor,TkinterDnD.Tk):
     def fail_run_start(self,error):
         if isinstance(self.runner,ParallelRun):
             self.runner.close()
-        self.last_error=f'실행 시작 실패 · {error}'
+        self.last_error=f'실행 시작 실패 · {report("실행 시작",error)}'
         self.event('log',self.last_error)
         self.event('state','오류')
         self.event('done',None)
@@ -1768,6 +1860,8 @@ class App(TabEditor,WorkflowEditor,TkinterDnD.Tk):
             self.paint(self.visible_parent[uid])
 
     def event(self,kind,value):
+        if self.extra_event(kind,value):
+            return
         if kind in ('tab_event','single_tab_event'):
             self.tab_run_event(*value)
             if kind=='single_tab_event' and value[1]=='state':
@@ -1776,7 +1870,7 @@ class App(TabEditor,WorkflowEditor,TkinterDnD.Tk):
             self.run_status='실행 중'
             if not self.runner.cancel.is_set():
                 self.pause_button.configure(state='normal')
-                label='실행 중 · F10 정지' if self.hotkeys is not None else '실행 중'
+                label=f'실행 중 · {self.hotkey_name("stop")} 정지' if self.hotkeys is not None else '실행 중'
                 self.status.configure(text=label)
         elif kind=='input_blocked':
             message='편집기가 입력 위치를 가리고 있습니다. 창을 최소화하면 계속합니다.'
@@ -1875,6 +1969,8 @@ class App(TabEditor,WorkflowEditor,TkinterDnD.Tk):
             completed=self.last_completed_step
             detail=f' · 마지막 성공 {completed[0]} · {completed[1]}단계 {completed[2]}' if completed else ''
             self.event('log',f'{self.cycle_caption}실행 종료 · {self.run_status}{detail}')
+            self.keep_run_record()
+            self.keep_learned_looks(self.runner)
             self.last_runner=self.runner
             self.runner=None
             for index,state in self.tab_status.items():
@@ -1895,6 +1991,10 @@ class App(TabEditor,WorkflowEditor,TkinterDnD.Tk):
 
     def poll(self):
         try:
+            self.polls=getattr(self,'polls',0)+1
+            if self.polls%33==0:
+                self.check_open_request()
+                self.check_schedules()
             for _ in range(160):
                 try:
                     kind,value=self.queue.get_nowait()
@@ -1904,6 +2004,16 @@ class App(TabEditor,WorkflowEditor,TkinterDnD.Tk):
         finally:
             if not self.destroying:
                 self.after(30,self.poll)
+
+    def check_open_request(self):
+        """Another start of the app asked this window to open a project."""
+        import single_instance
+        request=single_instance.take_request()
+        if request is None:
+            return
+        self.show_window()
+        if request!=single_instance.SHOW and self.editable() and self.abandon():
+            self.read(request)
 
     def show_frame(self):
         runner=self.runner or getattr(self,'last_runner',None)
@@ -1945,7 +2055,7 @@ class App(TabEditor,WorkflowEditor,TkinterDnD.Tk):
                 s['alternates']=[*s.get('alternates',[]),uid][:8]
                 self.render()
             except Exception as error:
-                messagebox.showerror('다른 모양 추가',str(error),parent=self)
+                messagebox.showerror('다른 모양 추가',report('다른 모양 추가',error),parent=self)
         select_screen(self,'image',picked)
 
     def set_anchor(self,s):
@@ -2041,6 +2151,10 @@ class App(TabEditor,WorkflowEditor,TkinterDnD.Tk):
         text.pack(fill='both',expand=True)
         text.insert('1.0','\n'.join(self.log) or '실행 기록이 없습니다.')
         text.configure(state='disabled')
+        row=tk.Frame(win)
+        row.pack(fill='x',padx=10,pady=8)
+        self.button(row,'파일로 내보내기…',lambda:self.export_log(win)).pack(side='right')
+        self.button(row,'지난 기록 폴더',self.open_run_folder).pack(side='right',padx=(0,8))
 
 
 def self_check(path):
@@ -2061,8 +2175,19 @@ def self_check(path):
     Path(path).write_text(json.dumps(report,ensure_ascii=False),encoding='utf-8')
 
 
-if __name__=='__main__':
+def main():
     if len(sys.argv)>2 and sys.argv[1]=='--self-check':
         self_check(sys.argv[2])
-    else:
-        App(sys.argv[1] if len(sys.argv)>1 else None).mainloop()
+        return
+    import single_instance
+    path=sys.argv[1] if len(sys.argv)>1 else None
+    if not single_instance.acquire():
+        # Already running: show that window (and hand over the file to open).
+        single_instance.request_open(path)
+        single_instance.bring_forward()
+        return
+    App(path).mainloop()
+
+
+if __name__=='__main__':
+    main()

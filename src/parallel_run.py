@@ -7,8 +7,9 @@ from time import monotonic
 
 import core
 from desktop import bounds
-from macro_tabs import tab_name, tab_project
+from macro_tabs import tab_project
 from runtime_capture import RuntimeCapture
+from error_report import report
 
 
 class InputGate:
@@ -100,8 +101,7 @@ class ParallelRun:
         gate = InputGate()
         try:
             for index, view in views.items():
-                keys = {key for step in core.walk(view['steps'])
-                        for key in (step['image'], step['watch'])}
+                keys = {key for step in core.walk(view['steps']) for key in core.step_images(step)}
                 view['images'] = {key: value for key, value in project['images'].items() if key in keys}
                 runner = core.Runner(view, lambda kind,value,i=index: self.event(i,kind,value),
                                      capture, output, editor_at=editor_at,
@@ -134,7 +134,7 @@ class ParallelRun:
                     self.cancel.set()
                     raise
         except Exception as error:
-            self.emit('log', f'탭 실행 오류 · {error}')
+            self.emit('log', f'탭 실행 오류 · {report("탭 실행", error)}')
             failed = True
         finally:
             self.close()
@@ -148,6 +148,6 @@ class ParallelRun:
             try:
                 self.capture.close()
             except Exception as error:
-                self.emit('log', f'공유 캡처 정리 오류 · {error}')
+                self.emit('log', f'공유 캡처 정리 오류 · {report("공유 캡처 정리", error)}')
             finally:
                 self.capture = None

@@ -1,6 +1,7 @@
 """Sequence execution, repeat ranges and image-triggered jumps."""
 import time
 import threading
+from error_report import report
 
 
 class Jump(Exception):
@@ -69,7 +70,7 @@ class Workflow:
                     pass
                 except Exception as error:
                     if started>=next_error_log and not self.watch_stop.is_set() and not self.cancel.is_set():
-                        self.emit('log',f'이미지 감시 재시도 · {error}')
+                        self.emit('log',f'이미지 감시 재시도 · {report("이미지 감시",error)}')
                         next_error_log=started+5
                 sweep+=1
                 self.watch_stop.wait(max(.012,.08-(time.monotonic()-started)))

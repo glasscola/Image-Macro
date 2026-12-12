@@ -12,6 +12,8 @@ ocr = ['winrt.windows.media.ocr', 'winrt.windows.graphics.imaging', 'winrt.windo
 ocr += ['comtypes', 'comtypes.client', 'comtypes.gen.UIAutomationClient', 'comtypes.gen.stdole',
         'comtypes.gen._944DE083_8FB8_45CF_BCB7_C477ACB2F897_0_1_0',
         'comtypes.gen._00020430_0000_0000_C000_000000000046_0_2_0']
+# Tray icon (app_extras.py).
+ocr += ['pystray', 'pystray._win32']
 analysis = Analysis(
     [str(source / 'app.py')],
     datas=datas,
