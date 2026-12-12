@@ -61,10 +61,8 @@ def clean(temp=None, own=None, now=None):
 
 def clean_later():
     """Run clean() in the background when this is the one-file exe."""
-    if not getattr(sys, 'frozen', False) or not hasattr(sys, '_MEIPASS'):
-        return
-    if Path(sys._MEIPASS).resolve() == Path(os.path.dirname(sys.executable)).resolve():
-        return  # a folder build: nothing is unpacked
+    if not getattr(sys, 'frozen', False):
+        return  # (also in the folder build: it removes what the v64 one-file exe left)
 
     def work():
         clean()

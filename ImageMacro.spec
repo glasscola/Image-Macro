@@ -21,7 +21,10 @@ analysis = Analysis(
     excludes=['matplotlib', 'scipy', 'pandas', 'torch'],
 )
 pyz = PYZ(analysis.pure)
-# One file: the release is a single Image Macro.exe (unpacked to a temporary
-# folder at start and removed again when the program ends).
-exe = EXE(pyz, analysis.scripts, analysis.binaries, analysis.datas, [], name='Image Macro',
-          console=False, upx=False, icon=icon)
+# Folder build. release/build_release.py packs it into one starter exe that
+# unpacks it once to %LOCALAPPDATA%\ImageMacro\app\<version>.
+version_file = Path(SPECPATH) / 'build' / 'version_info.txt'  # written by release/build_release.py
+exe = EXE(pyz, analysis.scripts, [], exclude_binaries=True, name='Image Macro',
+          console=False, upx=False, icon=icon,
+          version=str(version_file) if version_file.is_file() else None)
+collection = COLLECT(exe, analysis.binaries, analysis.datas, upx=False, name='Image Macro')

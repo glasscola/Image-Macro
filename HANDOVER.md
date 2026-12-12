@@ -191,6 +191,28 @@ benchmarks/accuracy/laptop_stability.py (new). No build, commit, push or release
   identifiers found. The repository is public, so the update check now reaches the release API (200).
 - Release: see the GitHub release v64 (asset `Image Macro.exe`).
 
+### 2026-12-12 — v65 built: starter exe (fast start), not released
+
+- Report from the user: the v64 exe showed "Failed to start embedded python interpreter: Failed to
+  import encodings module" on the development PC and started slowly. That PC runs Norton 360 (Defender
+  passive); no Defender/Code Integrity/Smart App Control events. On the laptop (Defender) the same v64 exe
+  never failed in 8 scenarios (two copies at once, second copy after 75 s, 5 quick starts, kill and
+  restart x5). Most likely cause: Norton blocking or holding files the one-file exe unpacks to
+  %TEMP% at every start (not reproducible without Norton).
+- Change: `release/Launcher.cs` + `release/build_release.py` (C# compiler shipped with Windows, .NET
+  Framework 4.x). The release exe holds the folder build as a ZIP resource; the first start unpacks it
+  once to `%LOCALAPPDATA%\ImageMacro\app\<version>` (small "처음 실행 준비 중" window), later starts
+  run it directly. Other versions are removed when not in use (rename first). `ImageMacro.spec`
+  back to the folder build with a version resource; `unpack_cleanup` also runs in the folder build
+  (removes v64 leftovers). Version v65.
+- Laptop: first start 9.38 s (one time), later starts 0.74-0.90 s (v64 6.1-6.4 s), restart after
+  kill 0.74 s, second start = 1 program 1 window, 5 quick first starts = 1 program, only `v65` left,
+  old `v64` removed, an in-use folder kept, arguments with spaces passed (self-check OK), no _MEI
+  folders, no error boxes, 223 unit tests pass.
+- Not verified: behaviour under Norton (the user's PC; the app is not launched there by Claude).
+  The v65 exe was copied to the user's download folder for a manual try.
+- Not committed or released yet.
+
 ## Working agreement for future changes
 
 For each application update, append a dated entry here and to `E:\obsidian\00_AI\Image Macro 인수인계.md`. Record:

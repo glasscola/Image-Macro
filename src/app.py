@@ -37,7 +37,7 @@ from parallel_run import ParallelRun
 from tab_editor import TabEditor
 from app_extras import AppExtras
 
-APP_TITLE='Image Macro v64'
+APP_TITLE='Image Macro v65'
 CLOSE_WAIT=3.0
 BG='#f0f4f9'
 WHITE='#ffffff'
@@ -57,7 +57,7 @@ COLORS={'running':('#eaf0ff',BLUE),'done':(WHITE,'#166a50'),
 
 
 class App(AppExtras,TabEditor,WorkflowEditor,TkinterDnD.Tk):
-    APP_VERSION='v64'
+    APP_VERSION='v65'
 
     def __init__(self,path=None):
         super().__init__()
