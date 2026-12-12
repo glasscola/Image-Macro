@@ -100,6 +100,14 @@ Updated: 2026-12-12
 - Open: the 100 ms target for a full-screen search while the screen keeps changing (clock changing: quick 56 ms, light 113 ms on the laptop; a first appearance still pays a whole-area confirmation); 2 negatives clicked in set 3 (text cut off, OCR cannot read the template); Explorer exposes unique descriptions for 25 of 59 controls; scope UI was checked by script, not by hand on the laptop; v61 push/release still waiting for the user.
 - Next: user review of the tables; decide push/release of v61/v62.
 
+### 2026-12-12 — Code and feature audit (no code changed)
+
+- Request: audit all code and features for basic safety before further updates.
+- Reproduced bug: multi-tab (parallel) runs drop images that only `anchor`, `context` or `alternates` reference (`parallel_run.ParallelRun.__init__` keeps only `image` and `watch`). Anchor/context steps fail with KeyError; alternates are silently ignored. Present since v61.
+- Confirmed by reading code (not reproduced): pause keeps hold/drag/recorded keys and buttons pressed; status line shows raw errors (`desktop.Input.move_to` error number, KeyError text), against the "no error codes in the UI" decision; long text steps cannot be stopped mid-typing; no project backups; project images are size-checked only after decoding; changed-area baselines capped by count (about 230 MB worst case on this desktop, calculated); UI Automation calls have no timeout (Windows default transaction timeout, per documentation, up to about 20 s); closing while a run hangs never finishes; learned-look list shared between threads without a lock; no single-instance guard (two copies share F7/F10); no Tk callback error handler or local error log; recordings store typed text, passwords included, in the project; dependencies unpinned; one parallel-run test.
+- Present and working: F10 global stop, atomic save, input release on run end (6 tests), GDI capture cleanup, IME messages with 25 ms timeout, display-change detection, watch-thread retry, project validation, OCR/control fallback in code, pyflakes clean except 4 unused imports, 183 unit tests.
+- Next: user decides which fixes to make; v61/v62 push and release still pending.
+
 ## Working agreement for future changes
 
 For each application update, append a dated entry here and to `E:\obsidian\00_AI\Image Macro 인수인계.md`. Record:
