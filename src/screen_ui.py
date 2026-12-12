@@ -281,15 +281,25 @@ def select_screen(app, mode, callback):
                 if min(x1-x0,y1-y0)<4:
                     return
                 result = (frame.crop((x0,y0,x1,y1)),(x0+x,y0+y,x1-x0,y1-y0))
+                cx, cy = x+(x0+x1)//2, y+(y0+y1)//2
                 try:
-                    from window_scope import window_at
-                    window = window_at(x+(x0+x1)//2, y+(y0+y1)//2)
+                    from window_scope import describe, handle_at
+                    handle = handle_at(cx, cy)
+                    window = describe(handle) if handle else None
                 except Exception:
-                    window = None
+                    handle = window = None
+                overlay.destroy()
+                control = None
+                if handle:
+                    # Asked now: the overlay is gone and this app is still hidden.
+                    try:
+                        from ui_target import describe as describe_control
+                        control = describe_control(cx, cy, result[1], handle)
+                    except Exception:
+                        control = None
                 # The capture dialog checks the new image against this screen.
                 app.last_selection = dict(frame=frame, origin=(x,y), displays=displays,
-                                          rect=result[1], window=window)
-                overlay.destroy()
+                                          rect=result[1], window=window, control=control)
                 app.deiconify()
                 callback(*result)
             else:

@@ -1,4 +1,21 @@
-# Accuracy benchmark (2026-12-12, v60 and v61)
+# Accuracy benchmark (2026-12-12, v60 to v62)
+
+## v62 results
+
+Synthetic sets (330 x 3), same scoring as below:
+
+| Set | v61 correct | **v62 correct** | Wrong-spot clicks | Negatives clicked (v61 -> v62) | v62 safe |
+|---|---|---|---|---|---|
+| 1 | 94.2% | **94.5%** | 0 | 1 -> 0 of 58 | 100.0% |
+| 2 | 90.3% | **90.6%** | 0 | 1 -> 0 of 58 | 100.0% |
+| 3 (unseen) | 90.3% | **90.3%** | 0 | 2 -> 2 of 58 | 99.4% |
+
+- The gain is the text veto (`recognition_text.text_contradicts`): a resized match is dropped when the template reads the same at three OCR sizes and no reading of the found place resembles it. A first version without the stability rule lost 3 correct matches; this one loses none.
+- Changed-area search (`dirty_tiles.py`, `bench/dirty_eq.py`): previous screen = case screen with the target painted over, then the real screen. 990 of 990 outcomes equal to the whole-area search.
+- Laptop (2880x1800, 200 %), `laptop_check.py` 48 cases: v60 / v61 / v62 all 36 of 48, 0 wrong, 0 negatives clicked.
+- Laptop, `laptop_v62.py`: waiting with nothing found, quick pass 296 ms (v61) -> 13.6 ms unchanged screen / 56.4 ms clock changing; light pass 670 ms -> 12.6 / 112.6 ms; 18 of 18 samples appearing give the same outcome. Scope: whole screen quick 291 ms, a quarter 74 ms. Controls (UI Automation): Notepad 15/15, Calculator 33/36, Paint 57/60, Explorer 25/25 of the usable controls found at the same place, 0 wrong; lookups 10-72 ms first, 0.4-1.2 ms after. Runner end to end: found by control description 63 ms, found again after the window moved 19 ms, minimized window not found.
+- Timing note: a minimized console runs at reduced speed on Windows 11 (power throttling); time measurements come from a run with a normal console.
+
 
 ## v61 results
 

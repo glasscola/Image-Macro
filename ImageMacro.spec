@@ -8,6 +8,10 @@ datas = [(icon, '.')] + collect_data_files('tkinterdnd2')
 # Windows OCR (text_ocr.py) imports these lazily; list them for the bundle.
 ocr = ['winrt.windows.media.ocr', 'winrt.windows.graphics.imaging', 'winrt.windows.storage.streams',
        'winrt.windows.globalization', 'winrt.windows.foundation', 'winrt.windows.foundation.collections']
+# UI Automation (ui_target.py): comtypes and its generated wrapper modules.
+ocr += ['comtypes', 'comtypes.client', 'comtypes.gen.UIAutomationClient', 'comtypes.gen.stdole',
+        'comtypes.gen._944DE083_8FB8_45CF_BCB7_C477ACB2F897_0_1_0',
+        'comtypes.gen._00020430_0000_0000_C000_000000000046_0_2_0']
 analysis = Analysis(
     [str(source / 'app.py')],
     datas=datas,

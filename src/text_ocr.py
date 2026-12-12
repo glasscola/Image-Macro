@@ -83,15 +83,16 @@ def read_lines(rgb, upscale=None):
     return lines
 
 
-def read_text(rgb):
-    """Normalized text of a small patch (a label), or None if OCR is unavailable."""
+def read_text(rgb, target=48):
+    """Normalized text of a small patch (a label), or None if OCR is unavailable.
+    target: the height, in pixels, the patch's text is enlarged to."""
     if not _load():
         return None
     pad = max(6, rgb.shape[0]//3)
     border = np.median(np.concatenate([rgb[0], rgb[-1], rgb[:, 0], rgb[:, -1]]), axis=0)
     padded = cv2.copyMakeBorder(np.ascontiguousarray(rgb), pad, pad, pad, pad, cv2.BORDER_CONSTANT,
                                 value=[int(v) for v in border])
-    factor = max(1., min(4., 48 / max(8, rgb.shape[0])))
+    factor = max(1., min(6., target / max(8, rgb.shape[0])))
     lines = read_lines(padded, factor)
     if lines is None:
         return None

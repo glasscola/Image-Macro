@@ -16,6 +16,8 @@ KINDS = {'image':'이미지 작업','text':'글자 입력','scroll':'스크롤',
  'continue':'다음 반복', 'stop':'전체 정지', 'record':'녹화 동작'}
 
 HEAVY_EVERY=2.0
+DIRTY_TILES=True
+UI_TARGETS=True
 
 def step(kind):
     return dict(id=uuid.uuid4().hex, kind=kind, name=KINDS[kind], enabled=True,
@@ -24,7 +26,8 @@ def step(kind):
       x2=200,y2=200,key='enter', failure='stop', children=[], otherwise=[],
       events=[], watch='', watch_timing='during',watch_apply='action',watch_action='break',
       image_mode='wait',image_action='click',button='left',clicks=1,interval=.1,text='',scroll=3,
-      color_match=True, window=None, window_scope=False, alternates=[], anchor=None)
+      color_match=True, window=None, window_scope=False, alternates=[], anchor=None,
+      monitor=None, roi_rel=None, scope_auto=False, uia=None, context=None)
 
 def encode_image(im):
     buf=io.BytesIO(); im.convert('RGB').save(buf,format='PNG')
@@ -99,10 +102,29 @@ def validate(p,ready=True,*,on_legacy_motion=None):
                                        not all(isinstance(window.get(k,''),str) for k in ('title','cls','exe'))):
                 raise ValueError('창 설정 오류')
             if not isinstance(s.get('window_scope',False),bool): raise ValueError('창 설정 오류')
+            if s.get('monitor') is not None and (not isinstance(s['monitor'],str) or len(s['monitor'])>64):
+                raise ValueError('모니터 설정 오류')
+            if not isinstance(s.get('scope_auto',False),bool): raise ValueError('범위 설정 오류')
+            control=s.get('uia')
+            if control is not None:
+                if (not isinstance(control,dict) or type(control.get('type')) is not int
+                        or not all(isinstance(control.get(k,''),str) for k in ('name','aid'))
+                        or not isinstance(control.get('frac'),list) or len(control['frac'])!=4):
+                    raise ValueError('화면 구성 정보 오류')
+                for v in control['frac']: number(v,-100,100)
+            if s.get('roi_rel') is not None:
+                if not isinstance(s['roi_rel'],list) or len(s['roi_rel'])!=4: raise ValueError('영역 형식 오류')
+                for v in s['roi_rel'][:2]: number(v,-30000,30000)
+                for v in s['roi_rel'][2:]: number(v,2,30000)
             alternates=s.get('alternates',[])
             if not isinstance(alternates,list) or len(alternates)>8 or not all(isinstance(a,str) for a in alternates):
                 raise ValueError('다른 모양 설정 오류')
             if any(a not in p['images'] for a in alternates): raise ValueError('다른 모양 이미지 누락')
+            for anchor in (s.get('context'),):
+                if anchor is not None and (not isinstance(anchor,dict) or anchor.get('image') not in p['images']):
+                    raise ValueError('주변 정보 설정 오류')
+                if anchor is not None:
+                    number(anchor.get('dx',0),-30000,30000); number(anchor.get('dy',0),-30000,30000)
             anchor=s.get('anchor')
             if anchor is not None:
                 if not isinstance(anchor,dict) or anchor.get('image') not in p['images']:
@@ -166,7 +188,8 @@ from recognition import match, search_regions, Model, recheck, _full_box
 
 
 def scoped(s):
-    return s['roi'] is not None or bool(s.get('window_scope') and s.get('window'))
+    return (s['roi'] is not None or bool(s.get('window_scope') and s.get('window'))
+            or bool(s.get('monitor')))
 
 
 def public_failure(status):
@@ -205,6 +228,11 @@ class Runner(Workflow):
         self.recovery_thread=None
         self.heavy_at={}
         self.learned={}
+        self.layout=None
+        self.ui_finder=None
+        self.scope_override=set()
+        self.scope_notes=set()
+        self.wide_at={}
         self.last_frame=None
         self.route_frame = None
         self.continuous=self.p.get('workflow_repeats',1)==0
@@ -228,9 +256,23 @@ class Runner(Workflow):
         target) and an anchor (a landmark the target sits next to)."""
         options=dict(diagnostic=diagnostic,budget=budget,quick=quick,checkpoint=checkpoint,
                      runtime_capture=runtime_capture,heavy=heavy)
+        if image is None and s.get('uia') and s.get('window'):
+            r=self.probe_control(s,diagnostic)
+            if r is not None:
+                return r
         if image is None and s.get('anchor'):
             return self.probe_near_anchor(s,shared_frame,options)
         r=self.probe_one(s,image,shared_frame=shared_frame,**options)
+        if image is None and r.get('status')=='ambiguous' and s.get('context'):
+            # Look-alikes: the surroundings saved at registration pick one.
+            near=self.probe_near_anchor(dict(s,anchor=s['context']),shared_frame,options)
+            if near['found']:
+                return near
+            return r
+        if image is None and not r['found'] and r.get('status')!='ambiguous':
+            other=self.probe_other_monitors(s,options)
+            if other is not None:
+                return other
         if image is not None or r['found'] or r.get('status')=='ambiguous' or not s.get('alternates'):
             return r
         frame,used,_=self.probe_cache.frame
@@ -242,6 +284,63 @@ class Runner(Workflow):
                 return dict(alt,image=other)
         return r
 
+    def probe_control(self,s,diagnostic=True):
+        """The target found through the program's own description of its
+        controls (see ui_target), or None to use the image search."""
+        if not UI_TARGETS or not self.native_capture:
+            return None
+        from ui_target import Finder
+        from window_scope import window_handle
+        from search_scope import contains
+        try:
+            hwnd=window_handle(s['window'])
+            if not hwnd:
+                return None
+            if self.ui_finder is None:
+                self.ui_finder=Finder()
+            box=self.ui_finder.find(s['id'],s['uia'],hwnd)
+            if box is None:
+                return None
+            from desktop import bounds
+            dx,dy,dw,dh=bounds()
+            x,y,w,h=box
+            if x<dx or y<dy or x+w>dx+dw or y+h>dy+dh or not contains(self.area(s),box):
+                return None
+            template=self.templates[s['image']]
+            if s.get('color_match',True):
+                from recognition import color_mismatch
+                pixels=np.asarray(self.capture(box))
+                if pixels.shape[:2]!=(h,w) or color_mismatch(pixels,template,(0,0,w,h)):
+                    return None
+        except (CaptureError,WindowMissing):
+            return None
+        px=x+min(w-1,round(w*s['offset'][0])); py=y+min(h-1,round(h*s['offset'][1]))
+        r=dict(found=True,status='found',reason='발견',score=1.,scale=w/template.width,second=0,
+               box=box,point=(px,py),method='uia')
+        if diagnostic:
+            self.last_detection=r
+        return r
+
+    def probe_other_monitors(self,s,options):
+        """A step that searches the monitor it was captured on (chosen
+        automatically) also looks at every monitor now and then, at most
+        every HEAVY_EVERY seconds: the window may have been moved. Once found
+        there, the step searches every monitor for the rest of the run."""
+        if (not s.get('scope_auto') or not s.get('monitor') or s['id'] in self.scope_override
+                or s.get('roi') is not None or (s.get('window_scope') and s.get('window'))):
+            return None
+        now=time.monotonic()
+        if now-self.wide_at.get(s['id'],-1e9)<HEAVY_EVERY:
+            return None
+        self.wide_at[s['id']]=now
+        wide=dict(s,monitor=None,scope_auto=False)
+        r=self.probe_one(wide,None,**dict(options,quick=True,budget=1))
+        if not r['found']:
+            return None
+        self.scope_override.add(s['id'])
+        self.emit('log',f'{s["name"]} · 다른 모니터에서 찾음 · 이번 실행은 전체 화면에서 찾습니다')
+        return r
+
     def learn(self,s,r):
         """Remember how the target actually looks on this screen when it was
         found by a slower, tolerant path (another size, the label's text...).
@@ -250,7 +349,7 @@ class Runner(Workflow):
         method=r.get('method')
         if not self.native_capture or s.get('anchor') or not r.get('box'):
             return
-        if method in ('exact_rgb','learned') or (method is None and abs(r.get('scale',1)-1)<.03):
+        if method in ('exact_rgb','learned','uia') or (method is None and abs(r.get('scale',1)-1)<.03):
             return
         try:
             model=self.templates[r.get('image') or s['image']]
@@ -292,7 +391,8 @@ class Runner(Workflow):
         if not found['found']:
             return dict(found,found=False,box=None,point=None)
         frame,_,origin=self.probe_cache.frame
-        ax,ay,aw,ah=found['box']
+        # A landmark found by its text outline reports the outline's box.
+        ax,ay,aw,ah=_full_box(found,self.templates[anchor['image']])
         scale=found.get('scale',1) or 1
         target=self.templates[s['image']]
         cx=ax+aw/2+anchor.get('dx',0)*scale; cy=ay+ah/2+anchor.get('dy',0)*scale
@@ -304,7 +404,7 @@ class Runner(Workflow):
             return dict(found,found=False,status='not_found',box=None,point=None)
         rect=(left,top,right-left,bottom-top)
         crop=frame.crop((left-ox,top-oy,right-ox,bottom-oy))
-        near=dict(s,roi=list(rect),window_scope=False)
+        near=dict(s,roi=list(rect),window_scope=False,roi_rel=None,monitor=None)
         return self.probe_one(near,None,exact_frame=(crop,list(rect)),**options)
 
     def probe_one(self,s,image=None,*,shared_frame=None,diagnostic=True,budget=1,quick=False,
@@ -373,9 +473,9 @@ class Runner(Workflow):
                 if r is not None:
                     results[key]=r.copy()
             if r is None:
-                r=search_regions(frame,template,regions,origin,s['scales'],source_dpi,
-                                 s['threshold'],s['offset'],cancel,budget=budget,quick=quick,fast=True,
-                                 color=s.get('color_match',True),heavy=heavy)
+                r=self.search_changed(frame,template,regions,origin,s,source_dpi,key,cancel,
+                                      dict(budget=budget,quick=quick,fast=True,
+                                           color=s.get('color_match',True),heavy=heavy))
                 if len(results)>=48:
                     results.pop(next(iter(results)))
                 results[key]=r.copy()
@@ -394,7 +494,49 @@ class Runner(Workflow):
             self.last_origin=used_origin
             self.last_detection=r
         return r
+    def search_changed(self,frame,template,regions,origin,s,source_dpi,key,cancel,options):
+        """search_regions, but only over the changed part of the screen when
+        the last search of this same area found nothing (see dirty_tiles)."""
+        from dirty_tiles import changed_rects, empty, margin_for, regions_for
+        args=(s['scales'],source_dpi,s['threshold'],s['offset'],cancel)
+        store=getattr(self.probe_cache,'dirty',None)
+        if store is None:
+            store=self.probe_cache.dirty={}
+        cached=getattr(self.probe_cache,'dirty_pixels',None)
+        if cached is not None and cached[0] is frame:
+            pixels=cached[1]
+        else:
+            pixels=np.asarray(frame)
+            self.probe_cache.dirty_pixels=(frame,pixels)
+        old=store.get(key) if DIRTY_TILES else None
+        r=None
+        if old is not None:
+            rects=changed_rects(old[0],pixels,margin_for(template,s['scales'],source_dpi,regions))
+            if rects==[]:
+                r=old[1].copy()
+            elif rects is not None:
+                part=regions_for(rects,regions,origin)
+                area=sum(r_['rect'][2]*r_['rect'][3] for r_ in regions)
+                if not part:
+                    r=old[1].copy()
+                elif sum(p_['rect'][2]*p_['rect'][3] for p_ in part)<=.5*area:
+                    trial=search_regions(frame,template,part,origin,*args,**options)
+                    if empty(trial):
+                        r=old[1].copy()
+        if r is None:
+            r=search_regions(frame,template,regions,origin,*args,**options)
+        if empty(r):
+            if key not in store and len(store)>=6:
+                store.pop(next(iter(store)))
+            store[key]=(pixels,r.copy())
+        else:
+            store.pop(key,None)
+        return r
+
     def confirm_target(self, s, previous):
+        if previous.get('method')=='uia':
+            again=self.probe_control(s,False)
+            return again['point'] if again else None
         x,y,w,h = previous['box']
         margin=8
         if self.native_capture:
@@ -439,7 +581,20 @@ class Runner(Workflow):
             if rect is None:
                 raise WindowMissing('대상 창을 기다리는 중입니다')
             return rect
-        return s['roi']
+        if not (s.get('monitor') or s.get('roi_rel')) or s['id'] in self.scope_override:
+            return s['roi']
+        from search_scope import resolve
+        if self.layout is not None:
+            desktop_rect,displays,find_rect=self.layout()
+        else:
+            from desktop import bounds, monitors
+            from window_scope import window_rect
+            desktop_rect,displays,find_rect=bounds(),monitors(),window_rect
+        rect,note=resolve(s,desktop_rect,displays,find_rect)
+        if note and s['id'] not in self.scope_notes:
+            self.scope_notes.add(s['id'])
+            self.emit('log',f'{s["name"]} · {note}')
+        return rect
 
     def check(self,monitor=True):
         if self.cancel.is_set(): raise Halt()

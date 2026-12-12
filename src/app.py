@@ -34,7 +34,7 @@ from macro_tabs import MAX_TABS, tab_count, tab_name, tab_project, tab_steps
 from parallel_run import ParallelRun
 from tab_editor import TabEditor
 
-APP_TITLE='Image Macro v61'
+APP_TITLE='Image Macro v62'
 BG='#f0f4f9'
 WHITE='#ffffff'
 INK='#14253b'
@@ -128,6 +128,8 @@ class App(TabEditor,WorkflowEditor,TkinterDnD.Tk):
         self.file_button.grid(row=0,column=0,sticky='w',padx=(0,10))
         self.cycle_button=self.button(settings,'탭 실행 · 1회',self.choose_cycles)
         self.cycle_button.pack(side='left')
+        self.scope_button=self.button(settings,'찾을 범위 · 전체',lambda:self.choose_scope([],tab=True))
+        self.scope_button.pack(side='left',padx=(6,0))
         self.cycle_caption=''
         controls=tk.Frame(bar,bg=WHITE)
         controls.grid(row=0,column=2,sticky='e')
@@ -137,7 +139,7 @@ class App(TabEditor,WorkflowEditor,TkinterDnD.Tk):
         self.stop_button=self.button(controls,'■  정지',self.stop,True)
         self.stop_button.configure(bg='#a52b46',activebackground='#842037',highlightbackground='#a52b46')
         self.pause_button=self.button(controls,'일시정지',self.pause)
-        for action in (self.file_button,self.cycle_button,self.run_button,self.stop_button,self.pause_button):
+        for action in (self.file_button,self.cycle_button,self.scope_button,self.run_button,self.stop_button,self.pause_button):
             action.configure(padx=11,pady=5)
         self.compact_toolbar=None
         bar.bind('<Configure>',lambda _:self.layout_toolbar())
@@ -401,6 +403,12 @@ class App(TabEditor,WorkflowEditor,TkinterDnD.Tk):
         display=f'{count}회' if count else '재등장마다' if self.tab_options.get('repeat_on_reappear') else '계속'
         self.cycle_button.configure(text='탭 실행 · '+display,
                                     state='normal' if self.editable() else 'disabled')
+        import search_scope
+        chosen=self.tab_options.get('search_scope') or {}
+        scope_text={'monitor':search_scope.monitor_name(chosen.get('monitor')),'window':'창 안',
+                    'rect':'그린 경계'}.get(chosen.get('kind'),'전체')
+        self.scope_button.configure(text='찾을 범위 · '+scope_text,
+                                    state='normal' if self.editable() else 'disabled')
         title=self.path.name.removesuffix('.imacro.json') if self.path else '프로젝트'
         if len(title)>15:
             title=title[:14]+'…'
@@ -458,6 +466,11 @@ class App(TabEditor,WorkflowEditor,TkinterDnD.Tk):
             anchor=self.project['images'].get((s.get('anchor') or {}).get('image'))
             if anchor:
                 desc+=f' · 기준점 ‘{anchor.get("name","기준")}’ 옆'
+            if s.get('context'):
+                desc+=' · 주변 정보로 구별'
+            import search_scope
+            if search_scope.mode(s)!='all':
+                desc+=f' · 범위 {search_scope.label(s)}'
             if s['id'] in self.collapsed:
                 desc+=f' · 행동 {len(s["children"])+len(s["otherwise"])}개 접힘'
         elif kind=='loop':
@@ -868,7 +881,7 @@ class App(TabEditor,WorkflowEditor,TkinterDnD.Tk):
         self.project['images'][uid]=info
         return uid
 
-    def add_image(self,image,name='화면 대상',roi=None,at=None,replace=None,window=None,window_scope=False):
+    def add_image(self,image,name='화면 대상',roi=None,at=None,replace=None,window=None,window_scope=False,control=None):
         if not self.editable():
             return
         try:
@@ -876,7 +889,7 @@ class App(TabEditor,WorkflowEditor,TkinterDnD.Tk):
                 raise ValueError('이미지는 가로·세로 4~8,000픽셀이어야 합니다.')
             self.snapshot()
             uid=self.asset(image,name,roi)
-            scope=dict(window=window,window_scope=bool(window and window_scope))
+            scope=dict(window=window,window_scope=bool(window and window_scope),uia=control if window else None,context=None)
             if replace:
                 replace['image']=uid
                 replace.update(scope)
@@ -884,16 +897,149 @@ class App(TabEditor,WorkflowEditor,TkinterDnD.Tk):
                 return replace
             s=core.step('image')
             s.update(image=uid,image_action='actions',wait_forever=True,**scope)
+            self.default_scope(s,roi)
             self.insert(s,at,snapshot=False)
             return s
         except Exception as e:
             messagebox.showerror('이미지 추가',str(e),parent=self)
+
+    def default_scope(self,s,roi):
+        """A new step searches the tab's chosen scope; without one, the
+        monitor it was captured on (only with several monitors). The latter
+        also looks at every monitor now and then, in case the window moved."""
+        import search_scope as scope
+        if scope.mode(s)=='window':
+            return
+        chosen=self.tab_options.get('search_scope')
+        try:
+            if isinstance(chosen,dict):
+                kind=chosen.get('kind')
+                if kind=='monitor' and chosen.get('monitor'):
+                    scope.apply(s,'monitor',monitor=chosen['monitor'])
+                elif kind=='window' and s.get('window'):
+                    scope.apply(s,'window')
+                elif kind=='rect' and chosen.get('roi'):
+                    from window_scope import window_rect
+                    scope.apply(s,'rect',roi=chosen['roi'],window_rect=window_rect(s['window']) if s.get('window') else None)
+                return
+            if roi:
+                displays=desktop.monitors()
+                x,y,w,h=roi
+                m=scope.monitor_at(displays,x+w/2,y+h/2)
+                if len(displays)>1 and m:
+                    scope.apply(s,'monitor',monitor=m['device'],auto=True)
+        except Exception:
+            pass
+
+    def scope_rect(self,s):
+        """The step's search rectangle on the current screen (None: all)."""
+        import search_scope as scope
+        from window_scope import find_window, window_rect
+        if scope.mode(s)=='window':
+            return find_window(s['window'],desktop.bounds())
+        return scope.resolve(s,desktop.bounds(),desktop.monitors(),window_rect)[0]
+
+    def choose_scope(self,steps,tab=False):
+        """Every monitor, one monitor, the window, or a drawn boundary.
+        Monitor numbers show only while this is open; nothing is drawn on the
+        screen afterwards."""
+        import search_scope as scope
+        from scope_ui import show_numbers, flash
+        if not self.editable():
+            return
+        try:
+            displays=desktop.monitors()
+        except Exception:
+            displays=[]
+        win=self.dialog('탭 전체 찾을 범위' if tab else '찾을 범위')
+        close=show_numbers(self,displays) if len(displays)>1 else (lambda:None)
+        win.bind('<Destroy>',lambda event:close() if event.widget is win else None)
+        box=tk.Frame(win,bg=WHITE,padx=16,pady=14)
+        box.pack(fill='x')
+        note=('이 탭의 모든 이미지 단계에 적용합니다. 새로 추가하는 단계도 이 범위로 시작합니다.' if tab else
+              '이 범위 안에서만 찾습니다. 좁을수록 빠르고, 범위 밖의 비슷한 곳은 누르지 않습니다.')
+        tk.Label(box,text=note,bg=WHITE,fg=MUTED,justify='left',wraplength=380).pack(anchor='w',pady=(0,8))
+        if tab:
+            chosen=self.tab_options.get('search_scope') or {}
+            current=(chosen.get('kind','all'),chosen.get('monitor'))
+        else:
+            current=(scope.mode(steps[0]),steps[0].get('monitor'))
+        def pick(kind,**values):
+            win.destroy()
+            if kind=='rect':
+                select_screen(self,'image',lambda image,roi:self.set_scope(steps,'rect',roi=list(roi),tab=tab))
+            else:
+                self.set_scope(steps,kind,tab=tab,**values)
+        def option(label,kind,selected,**values):
+            button=self.button(box,('✓  ' if selected else '     ')+label,lambda:pick(kind,**values))
+            button.configure(anchor='w')
+            button.pack(fill='x',pady=3)
+        option('전체 화면 (모든 모니터)','all',current[0]=='all')
+        if len(displays)>1:
+            for m in scope.ordered(displays):
+                x,y,w,h=m['rect']
+                primary=' · 주 모니터' if (x,y)==(0,0) else ''
+                option(f'{scope.monitor_name(m["device"])}  ·  {w}×{h}{primary}','monitor',
+                       current==('monitor',m['device']),monitor=m['device'])
+        candidates=[s for s in core.walk(self.tab_steps) if s['kind'] in scope.SEARCH_KINDS] if tab else steps
+        if any(s.get('window') for s in candidates):
+            option('창 안에서만 (창을 옮겨도 따라감)','window',current[0]=='window')
+        option('경계 직접 그리기…','rect',current[0]=='rect')
+        if not tab and current[0]!='all':
+            def show():
+                try:
+                    rect=self.scope_rect(steps[0])
+                except Exception:
+                    rect=None
+                if rect:
+                    flash(self,rect)
+                else:
+                    messagebox.showinfo('찾을 범위','지금 화면에서 범위를 찾을 수 없습니다. 창이 열려 있는지 확인하세요.',parent=win)
+            self.button(box,'범위 보기 (1초)',show).pack(anchor='e',pady=(8,0))
+
+    def set_scope(self,steps,kind,*,monitor=None,roi=None,tab=False):
+        import search_scope as scope
+        from window_scope import window_rect
+        self.snapshot()
+        if tab:
+            steps=[s for s in core.walk(self.tab_steps) if s['kind'] in scope.SEARCH_KINDS]
+            self.tab_options['search_scope']=dict(kind=kind,monitor=monitor,roi=roi)
+        outside=0
+        for s in steps:
+            if kind=='window' and not s.get('window'):
+                scope.apply(s,'all')
+                continue
+            base=window_rect(s['window']) if kind=='rect' and s.get('window') else None
+            scope.apply(s,kind,monitor=monitor,roi=roi,window_rect=base)
+            capture=self.project['images'].get(s['image'],{}).get('capture_rect')
+            try:
+                rect=self.scope_rect(s)
+            except Exception:
+                rect=None
+            if capture and rect is not None and not scope.contains(rect,capture):
+                outside+=1
+        self.preview_cache.clear()
+        self.render()
+        if outside:
+            messagebox.showwarning('찾을 범위',f'등록한 대상 {outside}개가 이 범위 밖에 있습니다.\n'
+                                   '그 화면에서는 찾지 못할 수 있으니 범위를 다시 확인하세요.',parent=self)
+
+    def attach_context(self,s,selection):
+        """Store the surroundings found for a new capture (see auto_landmark)."""
+        found=selection.get('context') if selection else None
+        if not found or not s:
+            return
+        image,rect,point=found
+        x,y,w,h=rect
+        uid=self.asset(image,'주변 정보',rect)
+        s['context']=dict(image=uid,dx=point[0]-(x+w/2),dy=point[1]-(y+h/2))
 
     def check_new_capture(self,dialog,advice,limit,selection,image,window,landmark=None):
         """Search the capture-time screen for other places like the new image."""
         import threading
         from capture_check import advice as advice_text, check_capture
         from window_scope import find_window, label as window_label
+        from search_scope import contains as search_scope_contains
         outcome={}
         def work():
             try:
@@ -902,6 +1048,11 @@ class App(TabEditor,WorkflowEditor,TkinterDnD.Tk):
                          for m in selection['displays']]
                 outcome['result']=check_capture(selection['frame'],selection['origin'],regions,
                                                 selection['rect'],image,window_rect=rect)
+                if outcome['result'] and outcome['result']['elsewhere']:
+                    # Look-alikes: save the surroundings that tell this one apart.
+                    from anchor_setup import auto_landmark
+                    dpi=next((m['dpi'] for m in selection['displays'] if search_scope_contains(m['rect'],selection['rect'])),96)
+                    selection['context']=auto_landmark(selection,image,dpi,core.step('image'))
             except Exception:
                 outcome['result']=None
         worker=threading.Thread(target=work,daemon=True,name='Image Macro capture check')
@@ -967,7 +1118,9 @@ class App(TabEditor,WorkflowEditor,TkinterDnD.Tk):
         controls.pack(fill='x')
         def confirm():
             dialog.destroy()
-            added=self.add_image(image,roi=roi,at=at,replace=replace,window=window,window_scope=limit.get())
+            added=self.add_image(image,roi=roi,at=at,replace=replace,window=window,window_scope=limit.get(),
+                                 control=selection.get('control') if selection else None)
+            self.attach_context(added,selection)
             if added and anchor_next.get():
                 self.after(150,lambda:self.set_anchor(added))
         self.button(controls,'이 이미지 사용',confirm,True).pack(side='right')
@@ -1328,15 +1481,8 @@ class App(TabEditor,WorkflowEditor,TkinterDnD.Tk):
         color=s.get('color_match',True)
         action(f'색까지 일치  ·  {"켜짐" if color else "꺼짐 (모양만 확인)"}',
                lambda:self.change(s,color_match=not color))
-        action('검색할 범위를 화면에서 선택',lambda:select_screen(self,'image',
-               lambda im,roi:self.change(s,roi=list(roi),scope_explicit=True,window_scope=False)))
-        if s['roi'] or s.get('window_scope'):
-            action('모든 모니터에서 찾기',lambda:self.change(s,roi=None,window_scope=False))
-        if s.get('window'):
-            from window_scope import label as window_label
-            inside=bool(s.get('window_scope'))
-            action(f'‘{window_label(s["window"])}’ 창 안에서만 찾기  ·  {"켜짐" if inside else "꺼짐"}',
-                   lambda:self.change(s,window_scope=not inside))
+        import search_scope
+        action(f'찾을 범위  ·  {search_scope.label(s)}',lambda:self.choose_scope([s]))
         if s['kind'] in ('image','wait'):
             wait = ('한 번 확인' if s['image_mode']=='once' else
                     '계속 기다림' if s['wait_forever'] else f'최대 {s["timeout"]:g}초')
@@ -1909,7 +2055,9 @@ def self_check(path):
     except OSError:
         font=ImageFont.load_default()
     ImageDraw.Draw(sample).text((18,8),'저장',font=font,fill='white')
-    report=dict(title=APP_TITLE,ocr=text_ocr.available(),read=template_text(Model(sample)))
+    import ui_target
+    report=dict(title=APP_TITLE,ocr=text_ocr.available(),read=template_text(Model(sample)),
+                controls=ui_target.available())
     Path(path).write_text(json.dumps(report,ensure_ascii=False),encoding='utf-8')
 
 

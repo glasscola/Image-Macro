@@ -78,19 +78,25 @@ def describe(hwnd):
                 exe=_exe(pid))
 
 
-def window_at(x, y):
-    """The front-most window of another program that contains the point."""
+def handle_at(x, y):
+    """Handle of the front-most window of another program at the point."""
     own = os.getpid()
     for hwnd, (left, top, width, height) in _windows():
         if left <= x < left+width and top <= y < top+height and _pid(hwnd) != own:
             spec = describe(hwnd)
             if spec['exe'] or spec['cls']:
-                return spec
+                return hwnd
     return None
 
 
-def find_window(spec, desktop_rect):
-    """Current rectangle of the remembered window, clipped to the desktop.
+def window_at(x, y):
+    """The front-most window of another program that contains the point."""
+    hwnd = handle_at(x, y)
+    return describe(hwnd) if hwnd else None
+
+
+def _match(spec):
+    """(handle, rect) of the remembered window, or None.
 
     Same program and window class are required; an exact title is preferred,
     otherwise the front-most matching window is used."""
@@ -102,16 +108,37 @@ def find_window(spec, desktop_rect):
             continue
         if spec.get('exe') and _exe(_pid(hwnd)) != spec['exe']:
             continue
-        candidates.append((_text(hwnd, user32.GetWindowTextW) == spec.get('title'), rect))
+        candidates.append((_text(hwnd, user32.GetWindowTextW) == spec.get('title'), (hwnd, rect)))
     if not candidates:
         return None
-    rect = next((rect for exact, rect in candidates if exact), candidates[0][1])
+    return next((item for exact, item in candidates if exact), candidates[0][1])
+
+
+def window_rect(spec):
+    """Current, unclipped rectangle of the remembered window, or None."""
+    found = _match(spec)
+    return found[1] if found else None
+
+
+def window_handle(spec):
+    found = _match(spec)
+    return found[0] if found else None
+
+
+def clip(rect, desktop_rect):
+    if rect is None:
+        return None
     dx, dy, dw, dh = desktop_rect
     left, top = max(rect[0], dx), max(rect[1], dy)
     right, bottom = min(rect[0]+rect[2], dx+dw), min(rect[1]+rect[3], dy+dh)
     if right-left < 2 or bottom-top < 2:
         return None
     return (left, top, right-left, bottom-top)
+
+
+def find_window(spec, desktop_rect):
+    """Current rectangle of the remembered window, clipped to the desktop."""
+    return clip(window_rect(spec), desktop_rect)
 
 
 def label(spec):

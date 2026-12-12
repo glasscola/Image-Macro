@@ -48,3 +48,38 @@ def locate_near(selection, target, source_dpi, step, growth=(3, 6, 12, 24)):
         if result['status'] == 'ambiguous':
             return None
     return None
+
+
+def auto_landmark(selection, target, source_dpi, step, limit=400):
+    """Pick, without asking, a landmark next to the selected target that tells
+    it apart from its look-alikes: the strip just left of it (a row's name),
+    then right, above and below. A strip counts only when it is unique on the
+    capture screen and leads back to exactly the selected target.
+    Returns (image, rect, point) or None."""
+    import numpy as np
+    frame, (ox, oy) = selection['frame'], selection['origin']
+    x, y, w, h = selection['rect']
+    gap = 4
+    side_w, side_h = min(limit, max(4 * w, 240)), h + 8
+    over_h = min(limit, max(h, 28))
+    shapes = [(x - gap - side_w, y - 4, side_w, side_h), (x + w + gap, y - 4, side_w, side_h),
+              (x - 8, y - gap - over_h, w + 16, over_h), (x - 8, y + h + gap, w + 16, over_h)]
+    regions = [dict(rect=tuple(d['rect']), dpi=d['dpi'], device=d['device']) for d in selection['displays']]
+    cx, cy = x + w / 2, y + h / 2
+    for lx, ly, lw, lh in shapes:
+        left, top = max(ox, lx), max(oy, ly)
+        right, bottom = min(ox + frame.width, lx + lw), min(oy + frame.height, ly + lh)
+        if right - left < 16 or bottom - top < 10:
+            continue
+        rect = (left, top, right - left, bottom - top)
+        crop = frame.crop((left - ox, top - oy, right - ox, bottom - oy))
+        if float(np.asarray(crop.convert('L'), np.float32).std()) < 8:
+            continue
+        found = search_regions(frame, Model(crop), regions, (ox, oy), (1.,), None, .95, (.5, .5),
+                               budget=2, quick=True, fast=True)
+        if not found['found'] or abs(found['box'][0] - left) > 2 or abs(found['box'][1] - top) > 2:
+            continue
+        point = locate_near(dict(selection, rect=rect), target, source_dpi, step, growth=(3, 6))
+        if point and abs(point[0] - cx) <= 3 and abs(point[1] - cy) <= 3:
+            return crop, rect, point
+    return None

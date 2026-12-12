@@ -7,7 +7,8 @@ from recognition_verify import verify
 from recognition_pose import pose_candidates
 from recognition_outline import outline_candidates
 from recognition_silhouette import contradicts_silhouette, silhouette_candidates, verify_silhouette
-from recognition_text import text_candidates
+from recognition_text import text_candidates, text_contradicts
+VETO_TEXT = True
 from recognition_multiscale import (background,color_boxes,compare_glyphs,glyphs,
                                     exact_anchors,glyph_candidates,proportional,quick_scaled_candidates,small_anchor_candidates,
                                     small_size_candidates,text_variants,tiny_pixels,tiny_size_candidates,verify_text,wide_candidates)
@@ -370,8 +371,15 @@ def search_regions(frame, template, regions, origin, configured, source_dpi,
     model = template if isinstance(template, Model) else Model(template)
     token = _FRAMES.set({})
     try:
-        return _search_regions(frame, model, regions, origin, configured, source_dpi, threshold, offset,
-                               check, budget=budget, quick=quick, fast=fast, color=color, heavy=heavy)
+        result = _search_regions(frame, model, regions, origin, configured, source_dpi, threshold, offset,
+                                 check, budget=budget, quick=quick, fast=fast, color=color, heavy=heavy)
+        if result.get('found') and VETO_TEXT:
+            ox, oy = origin
+            x, y, w, h = result['box']
+            local = dict(result, box=(x-ox, y-oy, w, h))
+            if text_contradicts(_pixels(frame), model, local):
+                return _result('not_found', '글자가 다름')
+        return result
     finally:
         _FRAMES.reset(token)
 

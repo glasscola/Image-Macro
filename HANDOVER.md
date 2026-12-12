@@ -85,6 +85,21 @@ Updated: 2026-12-12
 - Laptop test files are in `%USERPROFILE%\ImageMacroTest` (screen captures stay there).
 - Next: user confirmation to push `v61` and publish the v61 release.
 
+### 2026-12-12 — v62 built: search scope, changed-area search, control lookup, saved surroundings
+
+- Request: stop small one-by-one patches; change the approach. User decisions: keep the program size; usage (games vs. apps) is not fixed, so every new path falls back to the image search automatically; add a search scope choice (whole screen / monitor 1-2-3 / window / drawn boundary), boundary not drawn on screen after setup; verify on the laptop and report in tables.
+- Changes (branch `v62`, from `v61`):
+  - Search scope: `search_scope.py` (modes, monitor by device name, boundary kept relative to the window as `roi_rel`), `scope_ui.py` (monitor numbers while choosing, 1 s "범위 보기"; both excluded from capture), `app.py` (`choose_scope`, `set_scope`, `default_scope`, tab-wide "찾을 범위" button, card text "범위 ..."), `core.py` (`area`, `scoped`, `probe_other_monitors`: an automatic monitor scope also searches every monitor at most every 2 s and switches to whole screen for the run when found there). New step fields: `monitor`, `roi_rel`, `scope_auto`; tab option `search_scope`.
+  - Changed-area search: `dirty_tiles.py`, `core.Runner.search_changed` (only after a "nothing here" result; partial result other than "nothing" is re-searched on the whole area).
+  - Control lookup: `ui_target.py` (comtypes + UI Automation), registered in `screen_ui.select_screen` right after the overlay closes, stored as step `uia`; used first in `core.probe` / `confirm_target` (unique, on screen, enabled, not covered, colors agree); `window_scope.window_handle/handle_at/window_rect`.
+  - Saved surroundings: `anchor_setup.auto_landmark`, stored as step `context` when the capture check sees look-alikes; used only when the search is ambiguous. Fix: `probe_near_anchor` now uses the full box of a landmark found by its text outline (also affected v61 anchors).
+  - Text veto (`recognition_text.text_contradicts`, `stable_text`), small-label OCR retry at larger size (no measured gain, kept as harmless).
+  - `ImageMacro.spec` bundles comtypes; `requirements.txt` adds comtypes; `--self-check` reports `controls`. Title "Image Macro v62". Release gate baseline 312/299/298.
+- Tests: `python -m unittest discover -s src -q` -> 183 pass (new `test_v62.py`, 14 incl. learning). Benchmarks: see `benchmarks/accuracy/README.md` v62 section (909/990 vs 907, negatives clicked 4 -> 2, 0 wrong; changed-area 990/990 equal). Laptop: `laptop_check.py` and `laptop_v62.py` exes, results in `%USERPROFILE%\ImageMacroTest\p62\out`. v62 exe self-check on laptop: OCR true, read "저장", controls true.
+- Build: `dist/ImageMacro-v62-Windows-x64.zip` 79,095,609 bytes (v61 78,690,066). Committed locally on `v62`; not pushed, no release.
+- Open: the 100 ms target for a full-screen search while the screen keeps changing (clock changing: quick 56 ms, light 113 ms on the laptop; a first appearance still pays a whole-area confirmation); 2 negatives clicked in set 3 (text cut off, OCR cannot read the template); Explorer exposes unique descriptions for 25 of 59 controls; scope UI was checked by script, not by hand on the laptop; v61 push/release still waiting for the user.
+- Next: user review of the tables; decide push/release of v61/v62.
+
 ## Working agreement for future changes
 
 For each application update, append a dated entry here and to `E:\obsidian\00_AI\Image Macro 인수인계.md`. Record:

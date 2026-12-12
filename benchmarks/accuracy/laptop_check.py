@@ -23,7 +23,7 @@ from PIL import Image
 def _bundle():
     """Never called: lists modules the versions' src imports so the exe build includes them."""
     import ctypes.wintypes, base64, uuid, contextvars, queue, concurrent.futures, asyncio, functools  # noqa
-    import collections, copy, typing, pathlib, threading, contextlib, io, math, re, weakref  # noqa
+    import collections, copy, typing, pathlib, threading, contextlib, io, math, re, weakref, difflib  # noqa
     from PIL import ImageDraw, ImageFont, ImageGrab, ImageOps, ImageFilter, ImageChops  # noqa
     import cv2  # noqa
 
@@ -78,7 +78,8 @@ def main():
     count = int(sys.argv[3]) if len(sys.argv) > 3 else 24
     os.makedirs(out, exist_ok=True)
     rng = np.random.default_rng(7)
-    sys.path.insert(0, os.path.join(versions_dir, 'dev', 'src'))
+    newest = 'dev' if os.path.isdir(os.path.join(versions_dir, 'dev')) else sorted(os.listdir(versions_dir))[-1]
+    sys.path.insert(0, os.path.join(versions_dir, newest, 'src'))
     import desktop
     frame = desktop.capture()
     ox, oy = desktop.bounds()[:2]

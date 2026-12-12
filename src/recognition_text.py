@@ -13,6 +13,7 @@ import text_ocr
 
 SCALES = (.75, .8, .85, .9, .95, 1.05, 1.1, 1.15, 1.2, 1.25, 1.3, 1.4, 1.5, 1.6)
 _NONE = object()
+SMALL_RETRY = True
 
 
 def template_text(model):
@@ -22,6 +23,9 @@ def template_text(model):
         text = ''
         if not model.flat and 8 <= model.height <= 120 and model.width <= 600 and text_ocr.available():
             read = text_ocr.read_text(model.pixels)
+            if SMALL_RETRY and (not read or len(read) < 2) and model.height < 24:
+                # Small labels: OCR often needs them larger than usual.
+                read = text_ocr.read_text(model.pixels, 80)
             # One character is too weak a key: any 'x' or '1' would match.
             text = read if read and len(read) >= 2 else ''
         model._ocr_text = text
@@ -94,6 +98,53 @@ def text_candidates(pixels, model, scales, color_mismatch, check, limit=8):
             continue
         tried += 1
         check()
-        if text_ocr.read_text(patch) == text:
+        if text_ocr.read_text(patch) == text or (
+                SMALL_RETRY and h < 24 and text_ocr.read_text(patch, 80) == text):
             found.append((score, x, y, w, h))
     return found
+
+
+# Methods that compare the exact pixels or the text itself need no veto.
+_TRUSTED = {'exact_rgb', 'text', 'uia', 'tiny_rgb', 'glyph'}
+
+
+def stable_text(model):
+    """The template's text when OCR reads it identically at three sizes
+    ('' otherwise). Cut-off or tiny labels read differently each time and
+    must not veto anything. Cached on the model."""
+    text = getattr(model, '_stable_text', _NONE)
+    if text is _NONE:
+        text = ''
+        if template_text(model):
+            reads = {text_ocr.read_text(model.pixels, size) for size in (36, 48, 72)}
+            if len(reads) == 1:
+                text = reads.pop() or ''
+        model._stable_text = text if len(text) >= 2 else ''
+    return model._stable_text
+
+
+def text_contradicts(pixels, model, result):
+    """A resized or reshaped match whose label reads as clearly different text
+    (e.g. '다음 이미지' found on a '구간 반복' button of the same style).
+    Only clear disagreement counts: the template must read the same at three
+    sizes, and none of three readings of the found place may resemble it.
+    Measured on the offline benchmark (990 cases): removes 2 of 4 negative
+    screens clicked, no correct match lost."""
+    from difflib import SequenceMatcher
+    if not result.get('found') or not result.get('box') or result.get('method') in _TRUSTED:
+        return False
+    if result.get('method') == 'silhouette':
+        return False
+    if result.get('method') != 'pose' and abs((result.get('scale') or 1) - 1) < .03:
+        return False
+    x, y, w, h = result['box']
+    if w < 8 or h < 8 or x < 0 or y < 0 or y + h > pixels.shape[0] or x + w > pixels.shape[1]:
+        return False
+    expected = stable_text(model)
+    if not expected:
+        return False
+    patch = pixels[y:y + h, x:x + w]
+    reads = [text_ocr.read_text(patch, size) for size in (36, 48, 72)]
+    if sum(1 for r in reads if r and len(r) >= 2) < 2:
+        return False
+    return all(SequenceMatcher(None, expected, r or '').ratio() < .34 for r in reads)

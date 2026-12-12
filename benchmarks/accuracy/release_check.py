@@ -12,7 +12,7 @@ SRC = os.path.join(ROOT, 'src')
 EDITOR = os.path.join(ROOT, 'docs', 'editor.png')
 WORK = sys.argv[1] if len(sys.argv) > 1 else os.path.join(tempfile.gettempdir(), 'image-macro-accuracy')
 # Measured for v61 on 2026-12-12 (330 cases each; v60 was 303/296/291). Allow one case of noise.
-BASELINE = {'set1': 310, 'set2': 297, 'set3': 297}
+BASELINE = {'set1': 312, 'set2': 299, 'set3': 298}
 SETS = {'set1': 'make_dataset.py', 'set2': 'make_holdout.py', 'set3': 'make_final.py'}
 
 sys.path.insert(0, HERE)
