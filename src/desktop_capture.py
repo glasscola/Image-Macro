@@ -2,7 +2,10 @@
 import ctypes
 from ctypes import wintypes as win
 from functools import lru_cache
-from PIL import Image
+
+import cv2
+import numpy as np
+from screen_image import ScreenImage
 
 
 class BitmapHeader(ctypes.Structure):
@@ -38,20 +41,12 @@ def functions():
     return user, gdi
 
 
-@lru_cache(maxsize=1)
-def _compare_bytes():
-    compare = ctypes.CDLL('msvcrt').memcmp
-    compare.argtypes = (ctypes.c_void_p, ctypes.c_void_p, ctypes.c_size_t)
-    compare.restype = ctypes.c_int
-    return compare
-
-
 class CaptureBuffer:
     """Reuse the destination bitmap on the worker that owns the capture session."""
     def __init__(self):
         self.destination = self.bitmap = self.previous = self.pixels = None
         self.size = None
-        self.snapshot = self.snapshot_key = self.image = None
+        self.spare = self.image_key = self.image = None
 
     def _allocate(self, source, width, height):
         self.close()
@@ -83,7 +78,7 @@ class CaptureBuffer:
 
     def read(self, x, y, width, height, *, include_layered=True, reuse_unchanged=False):
         if width <= 0 or height <= 0:
-            raise ValueError("캡처 크기가 올바르지 않습니다.")
+            raise ValueError("캡처 크기가 올바르지 않아요.")
         user,gdi = functions()
         source = user.GetDC(None)
         if not source:
@@ -104,22 +99,25 @@ class CaptureBuffer:
             user.ReleaseDC(None,source)
 
     def _image_from_pixels(self, key):
+        """An image that owns its pixels. Read again into the same place and
+        nothing changed: the very same image as the last time. (The screen is
+        turned to RGB to compare: a second copy as Windows gives it was kept
+        for that, 26 MB for two monitors.)"""
+        width, height = self.size
+        raw = np.frombuffer(self.pixels, np.uint8).reshape(height, width, 4)
+        spare, self.spare = self.spare, None
+        rgb = cv2.cvtColor(raw, cv2.COLOR_BGRA2RGB, dst=spare)
+        if (key is not None and self.image_key == key and np.array_equal(rgb[::64], self.image.pixels[::64])
+                and np.array_equal(rgb, self.image.pixels)):          # (a changed screen: mostly seen in a few lines)
+            self.spare = rgb
+            return self.image
+        image = ScreenImage(rgb)
         if key is not None:
-            count = ctypes.sizeof(self.pixels)
-            if (self.snapshot_key == key and self.snapshot is not None
-                    and _compare_bytes()(self.pixels,self.snapshot,count) == 0):
-                return self.image
-        # The returned RGB image owns its pixels across subsequent reads.
-        image = Image.frombytes("RGB",self.size,self.pixels,"raw","BGRX")
-        if key is not None:
-            if self.snapshot is None:
-                self.snapshot = ctypes.create_string_buffer(count)
-            ctypes.memmove(self.snapshot,self.pixels,count)
-            self.snapshot_key,self.image = key,image
+            self.image_key, self.image = key, image
         return image
 
     def close(self):
-        self.snapshot = self.snapshot_key = self.image = None
+        self.spare = self.image_key = self.image = None
         if not self.destination:
             return
         _,gdi = functions()

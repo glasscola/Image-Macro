@@ -18,8 +18,9 @@ EMPTY_REASONS = {'일치하는 이미지 없음', '빠른 검색 완료 · 새 �
 
 
 def empty(result):
-    return (not result.get('found') and result.get('status') in ('not_found', 'incomplete')
-            and result.get('reason') in EMPTY_REASONS)
+    # By result code (gate.EMPTY_CODES), not by message text (D14).
+    import gate
+    return gate.empty(result)
 
 
 def changed_tiles(old, new, tile=TILE):

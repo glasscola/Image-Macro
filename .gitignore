@@ -8,3 +8,14 @@ dist/
 benchmarks/local_images/
 *.local.png
 *.local.jpg
+
+# v67: diagnostics output, real-photo test sets and personal screens stay local
+diag/
+*.diag.json
+benchmarks/results/
+benchmarks/**/out/
+*.local.*
+
+# Laptop connection scripts: addresses and accounts, never commit
+docs/editor-tools/lap.sh
+docs/editor-tools/full.sh

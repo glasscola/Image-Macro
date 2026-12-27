@@ -1,5 +1,6 @@
 """Cached registration models and screen gradients in physical pixels."""
-from functools import cached_property, lru_cache
+from functools import cached_property
+import threading
 
 from PIL import Image
 import cv2
@@ -25,14 +26,58 @@ def gradients(pixels):
     return best, bins
 
 
+def at_offset(size, fraction):
+    """Pixel of a click point along one side: inside the image as before
+    (the last pixel for 100 %), or outside it when the click was set beyond
+    the image (F5: a label found, the button around it clicked)."""
+    if fraction > 1:
+        return round(size * fraction)
+    return min(size - 1, round(size * fraction))
+
+
 class Model:
-    def __init__(self, image):
+    mask = None      # uint8 (255 = compare) or None: the whole rectangle
+    strict = False   # original size, every pixel within a small tolerance
+    alpha = None     # uint8 opacity of a picture with transparency (recognition_matte)
+
+    def __init__(self, image, *, mask=None, strict=False, alpha=None):
+        if mask is not None:
+            mask = np.asarray(mask.convert('L') if hasattr(mask, 'convert') else mask, np.uint8)
+            if mask.shape[:2] != (image.size[1], image.size[0]) or (mask > 127).mean() >= .999:
+                mask = None
+        self.mask = mask
+        if alpha is not None:
+            alpha = np.asarray(alpha.convert('L') if hasattr(alpha, 'convert') else alpha, np.uint8)
+            if alpha.shape[:2] == (image.size[1], image.size[0]) and alpha.min() < 250:
+                self.alpha = alpha
+        self.strict = bool(strict)
         self.pixels = rgb(image)
         self.width, self.height = image.size
         self.gray = cv2.cvtColor(self.pixels, cv2.COLOR_RGB2GRAY)
         self.flat = bool(np.max(np.ptp(self.pixels, axis=(0, 1))) < 8)
-        self.variant = lru_cache(maxsize=16)(self._variant)
-        self.anchor_variant = lru_cache(maxsize=12)(self._anchor_variant)
+        # Plain per-model dicts (T84): an lru_cache over a bound method, kept on
+        # the model, held the model itself, so models were freed only by
+        # Python's full collection.
+        self._variants = {}
+        self._anchor_variants = {}
+        self._variants_lock = threading.Lock()
+
+    def _kept(self, store, limit, key, make):
+        with self._variants_lock:
+            hit = store.get(key)
+        if hit is not None:
+            return hit
+        value = make(*key)
+        with self._variants_lock:
+            if len(store) >= limit and key not in store:
+                store.pop(next(iter(store)))
+            return store.setdefault(key, value)
+
+    def variant(self, width, height):
+        return self._kept(self._variants, 16, (width, height), self._variant)
+
+    def anchor_variant(self, width, height, resampling):
+        return self._kept(self._anchor_variants, 12, (width, height, resampling), self._anchor_variant)
 
     def _anchor_variant(self, width, height, resampling):
         resized = Image.fromarray(self.pixels).resize((width,height),resampling)
@@ -97,11 +142,15 @@ class Screen:
         self.gray = cv2.cvtColor(self.pixels, cv2.COLOR_RGB2GRAY)
         self.coarse = {}
         self.maps = None
+        # One thread builds the direction maps; the others sharing this screen
+        # wait for them instead of building their own (T84: up to six
+        # full-screen float copies at once on a busy board).
+        self.maps_lock = threading.Lock()
 
     def coarse_gray(self, factor=2):
         if factor not in self.coarse:
             height, width = self.gray.shape
-            even = self.gray[:height // factor * factor, :width // factor * factor]
-            self.coarse[factor] = cv2.resize(even, (width // factor, height // factor),
+            even = self.gray[:height // factor * factor or height, :width // factor * factor or width]
+            self.coarse[factor] = cv2.resize(even, (max(1, width // factor), max(1, height // factor)),
                                              interpolation=cv2.INTER_AREA)
         return self.coarse[factor]

@@ -4,6 +4,19 @@ import threading
 from error_report import report
 
 
+def linked_rows(steps):
+    """v68 (T10): rows a line from an enabled row leads to. Such a row runs
+    only when its line reaches it (it is not a start row of its own): never
+    again in its own turn of a sequential tab, never as a separate card of a
+    watch board."""
+    return {s['then'] for s in steps if s.get('then') and s.get('enabled',True)}
+
+
+class FailGoto(Exception):
+    """P1-07: a failed step goes on from a top-level step."""
+    def __init__(self,target): super().__init__(target); self.target=target
+
+
 class Jump(Exception):
     def __init__(self, target, result):
         self.target, self.result = target, result
@@ -18,7 +31,7 @@ def validate_flow(project):
             raise ValueError('반복 구간의 시작·끝과 횟수를 확인하세요.')
         indexes=set(range(a,b+1))
         if occupied & indexes:
-            raise ValueError('반복 구간은 서로 겹칠 수 없습니다.')
+            raise ValueError('반복 구간은 서로 겹칠 수 없어요.')
         occupied.update(indexes)
     scopes={r['id'] for r in project.get('ranges',[])} | {None}
     for rule in project.get('routes',[]):
@@ -38,6 +51,9 @@ class Workflow:
         self.seen_images=set()
         self.route_hits={}
         self.gesture_held=set()
+        # 12-22 (T60): a drag, a held key or a multi-click in progress: no jump
+        # or repeat-watch break cuts into it (it dropped the button mid-way).
+        self.atomic=0
         self.in_action=False
         self.watch_stop=threading.Event()
         self.watch_thread=None
@@ -57,7 +73,35 @@ class Workflow:
                                            name='ImageMacro image watch')
         self.watch_thread.start()
 
+    def watch_frame(self,background):
+        """The whole desktop for one sweep of watched images: the shared
+        capture of parallel tabs, or this watcher's own reused buffer (a
+        fresh bitmap each sweep cost an allocation and a full copy)."""
+        if not getattr(self,'native_capture',False):
+            return self.capture(None)
+        try:
+            if self.shared_capture is not None:
+                return self.shared_capture.read(None,self.capture)
+            if background:
+                if getattr(self,'watch_capture',None) is None:
+                    from runtime_capture import RuntimeCapture
+                    self.watch_capture=RuntimeCapture()
+                return self.watch_capture.read(None,self.capture)
+        except self.capture_error:
+            raise
+        except Exception as error:
+            raise self.capture_error(str(error)) from error
+        return self.capture(None)
+
     def watch_routes(self):
+        try:
+            self._watch_routes()
+        finally:
+            capture,self.watch_capture=getattr(self,'watch_capture',None),None
+            if capture is not None:
+                capture.close()
+
+    def _watch_routes(self):
         sweep=0
         next_error_log=0.
         while not self.watch_stop.is_set() and not self.cancel.is_set():
@@ -79,15 +123,17 @@ class Workflow:
 
     def observe_legacy(self, *, background, quick):
         with self.route_lock:
-            watches=[w for w in self.watches if w['s']['watch'] and
+            watches=[w for w in self.watches if w['s']['watch'] and w.get('cond','appear')=='appear' and
                      w['s']['watch_timing']=='during' and not w['latched']]
         if not watches:
             return
-        frame=self.capture(None)
+        from recognition import shared_frames
+        frame=self.watch_frame(background)
         for watch in watches:
             step=watch['s']
-            result=self.probe(step,step['watch'],shared_frame=frame,diagnostic=False,
-                              quick=quick,checkpoint=self.watch_checkpoint if background else None)
+            with shared_frames():
+                result=self.probe(step,step['watch'],shared_frame=frame,diagnostic=False,
+                                  quick=quick,checkpoint=self.watch_checkpoint if background else None)
             with self.route_lock:
                 if not any(w is watch for w in self.watches):
                     continue
@@ -110,9 +156,22 @@ class Workflow:
         if not rules:
             return
         self.last_route_check=now
+        from recognition import shared_frames
         frame=None
         detections={}
         eligible=[]
+        with shared_frames():
+            self._observe_rules(rules,detections,eligible,background,quick,now)
+        with self.route_lock:
+            active=self.repeat['id'] if self.repeat else None
+            eligible=[item for item in eligible if item[0] not in self.seen_images
+                      and item[3] in (None,active)]
+            if eligible and self.pending_jump is None:
+                self.pending_jump=eligible[0]
+                self.seen_images.update(uid for uid,_,_,_ in eligible[1:])
+
+    def _observe_rules(self,rules,detections,eligible,background,quick,now):
+        frame=None
         for rule in rules:
             uid=rule['target']
             target=self.top_steps[self.index[uid]]
@@ -121,7 +180,7 @@ class Workflow:
             try:
                 if uid not in detections:
                     if frame is None:
-                        frame=self.capture(None)
+                        frame=self.watch_frame(background)
                         if not background:
                             self.route_frame=(time.monotonic(),frame)
                     detections[uid]=self.probe(target,shared_frame=frame,diagnostic=False,
@@ -129,6 +188,7 @@ class Workflow:
                                                checkpoint=self.watch_checkpoint if background else None)
                 result=detections[uid]
             except self.capture_error:
+                eligible.clear()
                 return
             with self.route_lock:
                 if result['status']=='not_found':
@@ -150,17 +210,10 @@ class Workflow:
                     self.seen_images.add(uid)
                     continue
                 eligible.append((uid,result,rule.get('when','safe'),rule.get('scope')))
-        with self.route_lock:
-            active=self.repeat['id'] if self.repeat else None
-            eligible=[item for item in eligible if item[0] not in self.seen_images
-                      and item[3] in (None,active)]
-            if eligible and self.pending_jump is None:
-                self.pending_jump=eligible[0]
-                self.seen_images.update(uid for uid,_,_,_ in eligible[1:])
 
     def commit_route(self):
         with self.route_lock:
-            if not self.pending_jump or self.gesture_held:
+            if not self.pending_jump or self.gesture_held or getattr(self,'atomic',0):
                 return
             uid,result,when,scope=self.pending_jump
             if when=='after' and self.in_action:
@@ -191,21 +244,22 @@ class Workflow:
             self.repeat,self.repeat_count=None,0
             self.carried=None
             self.results.clear()
+            self.round_sent=self.sent_inputs   # what this round sends is counted from here (combo_watch)
             self.emit('workflow_iteration',(cycle,limit))
             self.execute_workflow_pass()
-            enabled=[step for step in self.top_steps if step['enabled']]
-            if (not limit or cycle<limit) and self.p.get('repeat_on_reappear') and len(enabled)==1:
-                first=enabled[0]
+            if (not limit or cycle<limit) and self.p.get('repeat_on_reappear'):       # (with one step only until 12-27: with a second it never waited)
+                first=next(step for step in self.top_steps if step['enabled'])
                 found=self.results.get(first['id'])
                 if first['kind']=='image' and first['enabled'] and found and found[1]['found'] and not first.get('repeat_while_visible'):
                     result=found[1]
-                    self.emit('waiting',(first['id'],0,'rearm','첫 이미지가 사라진 뒤 다시 나타나면 실행합니다.'))
+                    self.emit('waiting',(first['id'],0,'rearm','첫 이미지가 사라진 뒤 다시 나타나면 실행해요.'))
                     while result is not None:
                         result=self.verify_disappearance(first,result)
             if not limit or cycle<limit:
                 self.sleep(.025)
 
     def execute_workflow_pass(self):
+        linked=linked_rows(self.top_steps)
         while self.position<len(self.top_steps):
             step=self.top_steps[self.position]
             repeat=self.repeat_for.get(self.position)
@@ -217,9 +271,18 @@ class Workflow:
                 self.repeat_count+=1
                 self.emit('range_iteration',(repeat['start'],self.repeat_count,repeat['count']))
             try:
-                self.execute([step])
+                if step['id'] not in linked:      # a linked row runs from its line only (T10)
+                    self.execute([step])
                 self.check()
                 self.boundary()
+            except FailGoto as go:
+                # P1-07: a failed step chose to go on from another top-level step.
+                self.position=self.index[go.target]
+                if self.repeat is not None:
+                    self.emit('range_left',self.repeat['start'])
+                self.repeat,self.repeat_count=None,0
+                self.emit('transition',(step['id'],go.target))
+                continue
             except Jump as jump:
                 self.position=self.index[jump.target]
                 if self.repeat is not None:

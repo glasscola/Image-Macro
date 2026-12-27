@@ -1,21 +1,13 @@
 # Exact versions the v63 release was built and tested with (Python 3.14.6, Windows 11).
 # Install with: pip install -r requirements-lock.txt
 # requirements.txt keeps the looser minimums for development.
+# 2026-12-22: pynput, pystray (LGPL) and the unused pyautogui group (MouseInfo is GPL)
+# removed for the paid build; six stays (winrt/comtypes helpers may use it).
 comtypes==1.5.0
-mouseinfo==0.1.3
 numpy==2.5.2
 opencv-python==5.0.0.93
 Pillow==12.3.0
-pyautogui==0.9.54
-pygetwindow==0.0.9
 pyinstaller==6.22.3
-pymsgbox==2.0.1
-pynput==1.8.2
-pyperclip==1.11.0
-pyrect==0.2.0
-pyscreeze==1.0.1
-pystray==0.19.5
-pytweening==1.2.0
 six==1.17.0
 tkinterdnd2==0.7.0
 winrt-runtime==4.2.1

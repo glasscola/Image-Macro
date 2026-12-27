@@ -1,18 +1,17 @@
 """Fast pixel anchors and bounded pose recovery for registered screen images."""
-from functools import lru_cache
 
 import cv2
 import numpy as np
 from PIL import Image
 
-from recognition_features import Screen
+from recognition_features import Screen, at_offset
 from recognition_search import response
 from recognition_verify import verify
 
 
 def position(score,x,y,w,h,scale,offset,angle=0):
     return dict(score=score,box=(x,y,w,h),scale=scale,angle=angle,
-                point=(x+min(w-1,round(w*offset[0])),y+min(h-1,round(h*offset[1]))))
+                point=(x+at_offset(w,offset[0]),y+at_offset(h,offset[1])))
 
 
 def rotate(image, angle):
@@ -23,9 +22,18 @@ def rotate(image, angle):
     return cv2.warpAffine(image,matrix,(w,h),borderMode=cv2.BORDER_REPLICATE)
 
 
-@lru_cache(maxsize=12)
 def lanczos_pixels(model, width, height):
-    return np.asarray(Image.fromarray(model.pixels).resize((width,height),Image.Resampling.LANCZOS))
+    # Kept on the model (T84): a program-wide lru_cache held up to 12 models,
+    # with all their own caches, after their runs had ended.
+    sizes = model.__dict__.setdefault('_lanczos', {})
+    key = (width, height)
+    image = sizes.get(key)
+    if image is None:
+        if len(sizes) >= 12:
+            try: sizes.pop(next(iter(sizes)), None)    # another thread may evict at the same time (T86)
+            except (StopIteration, RuntimeError): pass
+        image = sizes.setdefault(key, np.asarray(Image.fromarray(model.pixels).resize((width,height),Image.Resampling.LANCZOS)))
+    return image
 
 
 def verify_scaled_pixels(screen,model,tw,th,x,y,radius):
@@ -52,6 +60,8 @@ def pose_candidates(frame,model,threshold,offset,check,*,local=None):
         return []
     screen=Screen(frame)
     h,w=screen.gray.shape
+    if min(h,w)<24:
+        return []           # nothing this small is looked for (a window with 4 px left on the screen: an error, T134)
     lo,hi,_,_=cv2.minMaxLoc(screen.gray)
     if hi-lo<8:
         return []

@@ -1,8 +1,33 @@
 """Resolve candidate coordinates and verify original screen pixels."""
 import cv2
 import numpy as np
-from recognition_search import response
+from recognition_search import flat, response
 from recognition_outline import aligned_detail
+
+
+FEW = 32                 # places: fewer are checked one by one
+PER_MEGAPIXEL = 50       # places a megapixel of screen from which one comparison of all is cheaper
+SLACK = .02              # far above the rounding between the large and the small comparison
+
+
+def lowest(threshold):
+    """The correlation below which verify turns a place down at once."""
+    return max(.40, threshold-.15)
+
+
+def hopeful(screen, target, positions, stride, threshold):
+    """The positions verify would not turn down at its first comparison, found
+    by one comparison of the whole screen instead of one a place (12-24: 1,550
+    small calls for an absent picture on a busy screen; with 8 cards at work
+    each waited for the interpreter: .3 s became 1.2 s). It only leaves out
+    what verify refuses: what stays is verified as before."""
+    if stride < 2 or len(positions) < max(FEW, PER_MEGAPIXEL*screen.gray.size/1e6) or flat(target):
+        return positions
+    radius = stride+2
+    best = cv2.dilate(response(screen.gray, target), np.ones((2*radius+1, 2*radius+1), np.uint8))
+    at = np.minimum(np.asarray(positions)*stride, (best.shape[1]-1, best.shape[0]-1))
+    keep = best[at[:, 1], at[:, 0]] >= lowest(threshold)-SLACK
+    return [place for place, stays in zip(positions, keep) if stays]
 
 
 def verify(screen, pixels, target, x, y, radius, threshold, resized=False, *, aligned=False):
@@ -15,7 +40,7 @@ def verify(screen, pixels, target, x, y, radius, threshold, resized=False, *, al
     scores = response(screen.gray[top:bottom,left:right], target)
     _, score, _, (dx, dy) = cv2.minMaxLoc(scores)
     x, y = left+dx, top+dy
-    if score < max(.40, threshold-(.28 if aligned else .15)):
+    if score < (max(.40, threshold-.28) if aligned else lowest(threshold)):
         return None
     patch = screen.pixels[y:y+h,x:x+w]
     if aligned and resized and score < threshold:
@@ -27,7 +52,7 @@ def verify(screen, pixels, target, x, y, radius, threshold, resized=False, *, al
         if np.max(np.abs((ref-ref.mean())-(actual-actual.mean()))) > 30:
             return None
         return float(score),x,y
-    if target.std() < 3:
+    if flat(target):
         # Equal-luminance colors still carry information. Check all channels.
         score = 1 - float(np.abs(pixels.astype(np.float32)-patch).mean())/85
     else:
@@ -56,8 +81,7 @@ def verify(screen, pixels, target, x, y, radius, threshold, resized=False, *, al
             b = cv2.GaussianBlur(local_patch,(5,5),.95)
             score = max(score,float(response(b,a)[0,0]))
         # Hue is checked independently; global brightness can change.
-        ref = pixels.astype(np.float32).mean(axis=(0,1))
-        actual = patch.astype(np.float32).mean(axis=(0,1))
+        ref, actual = (np.array(cv2.mean(np.ascontiguousarray(v))[:3]) for v in (pixels, patch))
         if np.max(np.abs((ref-ref.mean())-(actual-actual.mean()))) > 30:
             return None
     if min(w,h)<12 and (score<.978 or np.abs(pixels.astype(np.int16)-patch).mean()>8):

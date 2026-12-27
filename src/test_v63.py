@@ -200,8 +200,9 @@ class Messages(unittest.TestCase):
     def test_internal_errors_show_no_code_or_python_text(self):
         from error_report import GENERIC, public_message, report
         self.assertEqual(public_message(KeyError('abc123')), GENERIC)
+        self.assertNotIn('기록', GENERIC)            # only what the user can do (12-24)
         self.assertEqual(public_message(OSError(5, 'Access is denied')), GENERIC)
-        said = public_message(TimeoutError('이미지를 찾지 못했습니다 (오류 1400)'))
+        said = public_message(TimeoutError('이미지를 찾지 못했어요 (오류 1400)'))
         self.assertNotRegex(said, r'\d{3}')
         self.assertEqual(report('시험', ValueError('x')), GENERIC)
         log = Path(self.folder.name) / 'ImageMacro' / 'logs' / 'error.log'
@@ -244,6 +245,7 @@ class Files(unittest.TestCase):
     def test_broken_project_leaves_backup_readable(self):
         project = core.project()
         core.save(project, self.path)
+        project['workflow_repeats'] = 2             # (the same again is no other version, 12-27)
         core.save(project, self.path)
         self.path.write_text('{broken', encoding='utf-8')
         with self.assertRaises(Exception):
@@ -361,7 +363,7 @@ class Values(unittest.TestCase):
 
 class Schedules(unittest.TestCase):
     def test_daily_fires_once_per_day(self):
-        from app_extras import due_schedules
+        from schedules import due_schedules
         items = [dict(kind='daily', time='09:30', enabled=True)]
         marks = {}
         at = datetime(2026, 12, 12, 9, 30, 5)
@@ -370,7 +372,7 @@ class Schedules(unittest.TestCase):
         self.assertEqual(due_schedules(items, at + timedelta(days=1), marks, False), [0])
 
     def test_interval_and_open(self):
-        from app_extras import due_schedules
+        from schedules import due_schedules
         items = [dict(kind='every', minutes=2), dict(kind='open'), dict(kind='every', minutes=1, enabled=False)]
         marks = {}
         start = datetime(2026, 12, 12, 10, 0, 0)
@@ -456,32 +458,22 @@ class UnpackCleanup(unittest.TestCase):
     def test_a_removal_cut_short_is_finished_next_time(self):
         import unpack_cleanup
         with tempfile.TemporaryDirectory() as base:
-            half = self.make(base, '_MEI2001-old', ours=False)
-            self.assertEqual(unpack_cleanup.clean(base, Path(base) / 'none'), ['_MEI2001-old'])
+            half = self.make(base, '_MEI2001-imagemacro-old', ours=False)
+            self.assertEqual(unpack_cleanup.clean(base, Path(base) / 'none'), ['_MEI2001-imagemacro-old'])
             self.assertFalse(half.exists())
 
-
-class RunRecords(unittest.TestCase):
-    def test_only_newest_twenty_are_kept(self):
-        import app_extras
-        with tempfile.TemporaryDirectory() as folder, patch.dict(os.environ, {'LOCALAPPDATA': folder}):
-            start = datetime(2026, 12, 12, 8, 0, 0)
-            for index in range(25):
-                app_extras.save_run_record([f'줄 {index}'], '완료', start + timedelta(seconds=index))
-            records = sorted(app_extras.run_folder().glob('run-*.txt'))
-            self.assertEqual(len(records), app_extras.RUN_RECORDS)
-            self.assertIn('줄 24', records[-1].read_text(encoding='utf-8'))
-
-    def test_two_runs_in_one_second_keep_two_records(self):
-        import app_extras
-        with tempfile.TemporaryDirectory() as folder, patch.dict(os.environ, {'LOCALAPPDATA': folder}):
-            when = datetime(2026, 12, 12, 8, 0, 0, 500000)
-            first = app_extras.save_run_record(['첫 실행'], '완료', when)
-            second = app_extras.save_run_record(['둘째 실행'], '완료', when)
-            self.assertNotEqual(first, second)
-            texts = [r.read_text(encoding='utf-8') for r in app_extras.run_folder().glob('run-*.txt')]
-            self.assertEqual(len(texts), 2)
-            self.assertTrue(any('첫 실행' in t for t in texts) and any('둘째 실행' in t for t in texts))
+    def test_another_programs_old_folder_is_kept(self):
+        # 12-22: '-old' alone is a name another program may use: kept unless it
+        # holds this program's files (earlier versions parked there) or is empty.
+        import unpack_cleanup
+        with tempfile.TemporaryDirectory() as base:
+            other = self.make(base, '_MEI3001-old', ours=False)
+            legacy = self.make(base, '_MEI3002-old')
+            empty = Path(base) / '_MEI3003-old'
+            empty.mkdir()
+            removed = unpack_cleanup.clean(base, Path(base) / 'none')
+            self.assertEqual(sorted(removed), ['_MEI3002-old', '_MEI3003-old'])
+            self.assertTrue((other / 'python314.dll').exists())
 
 
 class Saver(unittest.TestCase):

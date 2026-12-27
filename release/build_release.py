@@ -1,13 +1,14 @@
 """Build the release: one starter exe that holds the folder build.
 
-    python release/build_release.py
+    python release/build_release.py [--desktop]
 
 1. PyInstaller folder build (ImageMacro.spec) -> dist/Image Macro/
 2. That folder as build/payload.zip
 3. release/Launcher.cs compiled with the C# compiler that ships with Windows
    (.NET Framework 4.x, nothing to install) -> dist/ImageMacro-<version>-Windows-x64.exe
+4. --desktop: that exe replaces "Image Macro.exe" on the user's desktop
 """
-import re, shutil, subprocess, sys, zipfile
+import hashlib, os, re, shutil, subprocess, sys, zipfile
 from pathlib import Path
 
 root = Path(__file__).resolve().parent.parent
@@ -47,8 +48,11 @@ with zipfile.ZipFile(payload, 'w', zipfile.ZIP_DEFLATED, compresslevel=6) as z:
         if path.is_file():
             z.write(path, path.relative_to(folder).as_posix())
 
+# Another build of the same version is unpacked anew (its own folder).
+number_of_build = hashlib.sha256(payload.read_bytes()).hexdigest()[:8]
 source = build / 'Launcher.cs'
-source.write_text((root / 'release' / 'Launcher.cs').read_text(encoding='utf-8').replace('@VERSION@', version).replace('@NUMBER@', str(number)),
+source.write_text((root / 'release' / 'Launcher.cs').read_text(encoding='utf-8').replace('@VERSION@', version).replace('@NUMBER@', str(number))
+                  .replace('@BUILD@', number_of_build),
                   encoding='utf-8')
 out = dist / f'ImageMacro-{version}-Windows-x64.exe'
 subprocess.run([str(csc), '/nologo', '/target:winexe', '/optimize+', '/codepage:65001',
@@ -58,4 +62,13 @@ subprocess.run([str(csc), '/nologo', '/target:winexe', '/optimize+', '/codepage:
                 '/r:System.IO.Compression.dll', '/r:System.IO.Compression.FileSystem.dll',
                 '/r:System.Windows.Forms.dll', '/r:System.Drawing.dll',
                 f'/out:{out}', str(source)], check=True)
-print(out, out.stat().st_size)
+print(out, out.stat().st_size, number_of_build)
+
+if '--desktop' in sys.argv:
+    import ctypes
+    path = ctypes.create_unicode_buffer(260)
+    ctypes.windll.shell32.SHGetFolderPathW(None, 0x10, None, 0, path)      # CSIDL_DESKTOPDIRECTORY
+    place = Path(path.value) / 'Image Macro.exe'
+    shutil.copy2(out, place.with_suffix('.new'))
+    os.replace(place.with_suffix('.new'), place)
+    print(place)

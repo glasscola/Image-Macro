@@ -1,8 +1,6 @@
 numpy>=1.26
 opencv-python>=4.8
 Pillow>=10
-pyautogui>=0.9.54
-pynput>=1.7
 
 tkinterdnd2>=0.7
 winrt-runtime>=3.2
@@ -13,4 +11,5 @@ winrt-Windows.Globalization>=3.2
 winrt-Windows.Foundation>=3.2
 winrt-Windows.Foundation.Collections>=3.2
 comtypes>=1.4
-pystray>=0.19
+# 2026-12-22 paid build: pynput, pystray (LGPL) replaced by win_input.py / win_tray.py;
+# pyautogui (unused; its helper MouseInfo is GPL) removed. See docs/licenses/LICENSES.md.

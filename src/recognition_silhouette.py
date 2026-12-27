@@ -17,6 +17,7 @@ class Silhouette(NamedTuple):
     seed_upper: tuple
     segments: tuple
     holes: int
+    full_holes: int = -1        # at its own size
 
 
 def _mask(pixels, lower, upper):
@@ -33,6 +34,35 @@ def _holes(mask):
         return 0
     return sum(parent>=0 and cv2.contourArea(contour)>=24
                for contour,(_,_,_,parent) in zip(contours,hierarchy[0]))
+
+
+def _other_holes(ink, observed, reference):
+    """Another number of closed holes (B for 8). A picture far wider or higher
+    than the 64 lines it is compared in is counted at its own size too: in the 64 lines
+    the small letters above a long bar run together (video of 12-26)."""
+    if _holes(observed) == reference.holes:
+        return False
+    if ink.size <= reference.mask.size or reference.full_holes < 0:
+        return True
+    size = reference.width, reference.height
+    if ink.shape[::-1] != size:             # shown at another size
+        ink = np.uint8(cv2.resize(ink, size, interpolation=cv2.INTER_AREA if ink.shape[1] > size[0] else cv2.INTER_LINEAR) >= 128)
+    return _holes(ink) != reference.full_holes
+
+
+def _glyphs(patch, reference):
+    """The ink of the label in the patch, cut to its size."""
+    ink = _mask(patch,reference.lower,reference.upper)
+    left,top,width,height = cv2.boundingRect(ink)
+    # A candidate can extend beyond a label onto a background that shares
+    # its ink color. Remove edge-connected spill from the interior check.
+    if (left==0 or top==0 or left+width==ink.shape[1] or top+height==ink.shape[0]):
+        _, labels = cv2.connectedComponents(ink)
+        edges = np.unique(np.concatenate((labels[0],labels[-1],labels[:,0],labels[:,-1])))
+        if np.any(edges):
+            ink[np.isin(labels,edges[edges!=0])] = 0
+            left,top,width,height = cv2.boundingRect(ink)
+    return ink[top:top+height,left:left+width]
 
 
 def contradicts_silhouette(pixels, model, box):
@@ -54,35 +84,39 @@ def contradicts_silhouette(pixels, model, box):
         patch = np.asarray(pixels.crop((x0,y0,x1,y1)).convert('RGB'))
     if not patch.size:
         return False
-    ink = _mask(patch,reference.lower,reference.upper)
-    left,top,width,height = cv2.boundingRect(ink)
-    # A candidate can extend beyond a label onto a background that shares
-    # its ink color. Remove edge-connected spill from the interior check.
-    if (left==0 or top==0 or left+width==ink.shape[1] or top+height==ink.shape[0]):
-        _, labels = cv2.connectedComponents(ink)
-        edges = np.unique(np.concatenate((labels[0],labels[-1],labels[:,0],labels[:,-1])))
-        if np.any(edges):
-            ink[np.isin(labels,edges[edges!=0])] = 0
-            left,top,width,height = cv2.boundingRect(ink)
+    ink = _glyphs(patch,reference)
+    height,width = ink.shape
     if min(width,height)<12:
         return False
     sx,sy = width/reference.width,height/reference.height
     if not .84 <= sx/sy <= 1.18:
         return False
-    observed = _normalize(ink[top:top+height,left:left+width],reference.mask.shape[1])
+    observed = _normalize(ink,reference.mask.shape[1])
     # Holes close up when small or re-rendered text is antialiased. Only
     # trust a hole count when the glyphs are tall enough to keep counters open.
-    if _holes(observed) != reference.holes:
+    if not _other_holes(ink, observed, reference) and not _other_strokes(observed, reference.mask, reference.segments, height):
+        return False
+    if height<40 or (w,h)==(model.width,model.height):
         return True
+    # At another size the picture itself, brought to that size, has another number of holes or a pixel more at its rim
+    # as well (12-26: a file 1.5 times as large): it is compared with that.
+    own = _glyphs(np.ascontiguousarray(model.variant(w,h)[0][y0-y:y1-y,x0-x:x1-x]),reference)
+    if min(own.shape)<12 or _holes(own)!=_holes(ink):
+        return True
+    own = _normalize(own,observed.shape[1])
+    return _holes(own)!=_holes(observed) or _other_strokes(observed, own, reference.segments, height)
+
+
+def _other_strokes(observed, mask, segments, height):
     # Re-rendered text (DPI change, blur, compression) shifts strokes by a
     # pixel or two. Judge each character on strokes explained within that
     # distance, as verify_silhouette does, instead of raw overlap.
     radius = 2 if height<40 else 1
     kernel = np.ones((radius*2+1,radius*2+1),np.uint8)
-    near_ref = cv2.dilate(reference.mask.astype(np.uint8),kernel).astype(bool)
+    near_ref = cv2.dilate(mask.astype(np.uint8),kernel).astype(bool)
     near_obs = cv2.dilate(observed.astype(np.uint8),kernel).astype(bool)
-    for start,end in reference.segments:
-        expected, actual = reference.mask[:,start:end], observed[:,start:end]
+    for start,end in segments:
+        expected, actual = mask[:,start:end], observed[:,start:end]
         either = np.count_nonzero(expected | actual)
         explained = np.count_nonzero((actual & near_ref[:,start:end]) | (expected & near_obs[:,start:end]))
         if explained < .80*either:
@@ -152,7 +186,7 @@ def verify_silhouette(pixels, reference, threshold, minimum, maximum):
     score = weight*raw + (1-weight)*np.count_nonzero(explained)/union
     if score < max(.91,threshold):
         return None
-    if _holes(observed) != reference.holes:
+    if _other_holes(ink[y:y+h,x:x+w], observed, reference):
         return None
     for a,b in reference.segments:
         count = np.count_nonzero(either[:,a:b])
@@ -201,7 +235,7 @@ def build_silhouette(pixels):
     normalized = _normalize(ink,max(32,min(256,round(64*w/h))))
     bounds = np.flatnonzero(np.diff(np.pad(normalized.any(axis=0).astype(np.int8),1)))
     segments = tuple((a,b) for a,b in zip(bounds[::2],bounds[1::2]) if b-a>=4)
-    return Silhouette(w,h,normalized,x,y,lower,upper,seed_lower,seed_upper,segments,_holes(normalized))
+    return Silhouette(w,h,normalized,x,y,lower,upper,seed_lower,seed_upper,segments,_holes(normalized),_holes(ink))
 
 
 def silhouette_candidates(pixels, reference, threshold, check, minimum, maximum):

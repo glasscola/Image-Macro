@@ -3,7 +3,7 @@
 One of four choices, stored on the step:
   all      every monitor (roi None, no monitor)
   monitor  one monitor, kept by its device name ('\\\\.\\DISPLAY2'); its number
-           is shown to the user. A missing monitor means every monitor.
+           is shown to the user. A missing monitor is waited for (never every monitor).
   window   the remembered window (window_scope True)
   rect     a boundary the user drew (roi). When the step knows its window,
            roi_rel keeps the boundary relative to that window so it follows
@@ -12,7 +12,7 @@ No boundary is ever drawn on the screen while running.
 """
 import re
 
-SEARCH_KINDS = ('image', 'wait', 'find', 'condition')
+SEARCH_KINDS = ('image', 'wait', 'find', 'condition', 'combo')
 
 
 def monitor_number(device):
@@ -54,15 +54,15 @@ def label(s):
     if kind == 'window':
         return '창 안'
     if kind == 'rect':
-        return '그린 경계'
+        return '그린 곳'
     return '전체 화면'
 
 
-def apply(s, kind, *, monitor=None, roi=None, window_rect=None, auto=False):
+def apply(s, kind, *, monitor=None, roi=None, window_rect=None):
     """Change the step's scope. Returns the changed fields."""
     values = dict(roi=None, roi_rel=None, monitor=None, scope_auto=False, window_scope=False)
     if kind == 'monitor':
-        values.update(monitor=monitor, scope_auto=auto)
+        values.update(monitor=monitor)
     elif kind == 'window':
         values.update(window_scope=bool(s.get('window')))
     elif kind == 'rect':
@@ -94,9 +94,13 @@ def resolve(s, desktop_rect, displays, find_rect=None):
     if device:
         m = next((m for m in displays if m['device'] == device), None)
         if m is None:
-            return None, f'{monitor_name(device)} 없음 · 전체 화면에서 찾는 중'
+            # P0-01 (2026-12-21): not widened to every monitor any more.
+            return MISSING, f'{monitor_name(device)} 없음 · 모니터를 다시 연결하거나 범위를 다시 고르세요'
         return tuple(m['rect']), None
     return None, None
+
+
+MISSING = 'missing'     # resolve(): the step's monitor is not connected
 
 
 def contains(rect, box):

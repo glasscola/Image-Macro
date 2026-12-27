@@ -54,7 +54,7 @@ def monitors():
         return True
 
     if not enum(None, None, visit, 0) or info_failed or not items:
-        raise CaptureError('모니터 목록을 읽을 수 없습니다.')
+        raise CaptureError('모니터 목록을 읽을 수 없어요.')
     return items
 
 def capture_metadata(roi):
@@ -83,8 +83,17 @@ def capture(roi=None):
 def capture_runtime(roi=None):
     """Use a plain screen copy for continuous recognition."""
     from desktop_capture import capture_rectangle
+    from screen_image import ScreenImage
 
     rect = roi or bounds()
+    try:
+        from screen_copy import SCREENS
+        if SCREENS.users:                    # a run reads the screen this way already
+            frame = ScreenImage(SCREENS.read(tuple(rect))[1])
+            if frame.getbbox():
+                return frame
+    except OSError:
+        pass
     try:
         frame = capture_rectangle(*rect, include_layered=False)
         if frame.getbbox():
@@ -99,21 +108,38 @@ def local_to_screen(point,roi=None):
 
 class Input:
     def __init__(self):
-        from pynput import mouse,keyboard
-        self.mouse=mouse.Controller();self.keys=keyboard.Controller();self.buttons=mouse.Button;self.Key=keyboard.Key
-        self.held=set()
+        # Own Win32 input (win_input.py) in place of pynput (LGPL), same key names.
+        from win_input import Mouse,Keyboard,Button
+        self.mouse=Mouse();self.keys=Keyboard();self.buttons=Button
+        self.held={}          # held keys in the order pressed (dict, 12-22)
         self.held_buttons=set()
+        # 12-22 (T60): the run's stop event. Checked right before anything is
+        # pressed or moved: a stop between the runner's last check and the
+        # send let one input out. Letting go is always sent.
+        self.stop=None
+    place=None            # 12-27: where the next press or release belongs (move_to sets it, one button change uses it)
+    def stopped(self):
+        stop=getattr(self,'stop',None)
+        if stop is not None and stop.is_set():
+            from automation_errors import Halt
+            raise Halt()
     def move_to(self,x,y):
+        self.place=None
         if self.mouse.position==(x,y):
+            self.place=(x,y)
             return
+        self.stopped()
         user32=ctypes.WinDLL('user32',use_last_error=True)
         if not user32.SetCursorPos(x,y):
             raise InputBlocked(f'커서 이동 실패 · Windows 오류 {ctypes.get_last_error()}')
         current=self.mouse.position
         if current!=(x,y):
             raise PointerMoved(f'마우스 위치 변경 · 요청 {(x,y)}, 실제 {current}')
+        self.place=(x,y)
 
     def _button_events(self,button,states):
+        """12-27: the move to its place and the press go out as one: the user moving the mouse in the
+        moment between them had it pressed somewhere else (Windows puts nothing between inputs sent together)."""
         from ctypes import wintypes as w
 
         class MouseInput(ctypes.Structure):
@@ -126,10 +152,17 @@ class Input:
         down,up,data={self.buttons.left:(2,4,0),self.buttons.right:(8,16,0),
                       self.buttons.middle:(32,64,0),self.buttons.x1:(128,256,1),
                       self.buttons.x2:(128,256,2)}[button]
-        items=(Event*len(states))(*(Event(0,MouseInput(0,0,data,down if state else up,0,0))
-                                    for state in states))
+        place,self.place=self.place,None
+        rows=[Event(0,MouseInput(0,0,data,down if state else up,0,0)) for state in states]
+        ahead=0
+        if place is not None:
+            left,top,wide,high=bounds()
+            if left<=place[0]<left+wide and top<=place[1]<top+high:
+                ahead=1        # absolute, over all screens; the middle of the pixel, so rounding never leaves it
+                rows.insert(0,Event(0,MouseInput(int((place[0]-left+.5)*65536/wide),int((place[1]-top+.5)*65536/high),0,0xC001,0,0)))
+        items=(Event*len(rows))(*rows)
         user32=ctypes.WinDLL('user32',use_last_error=True)
-        sent=user32.SendInput(len(states),items,ctypes.sizeof(Event))
+        sent=max(0,user32.SendInput(len(rows),items,ctypes.sizeof(Event))-ahead)
         if sent:
             if states[sent-1]:
                 self.held_buttons.add(button)
@@ -137,29 +170,59 @@ class Input:
                 self.held_buttons.discard(button)
         if sent!=len(states):
             if sent and len(states)>1:
-                if user32.SendInput(1,ctypes.byref(items[1]),ctypes.sizeof(Event)):
+                if user32.SendInput(1,ctypes.byref(rows[-1]),ctypes.sizeof(Event)):
                     self.held_buttons.discard(button)
             raise InputBlocked(f'클릭 입력 전달 실패 · {sent}/{len(states)}')
 
     def click_at(self,x,y,button):
         self.move_to(x,y)
+        self.stopped()
         self._button_events(button,(True,False))
 
     def mouse_button(self,button,down):
+        if down:
+            self.stopped()
         self._button_events(button,(down,))
 
+    def type(self,character):
+        self.stopped()
+        self.keys.type(character)
+
+    ALIASES={'ctrl_l':'ctrl','ctrl_r':'ctrl','shift_l':'shift','shift_r':'shift','alt_l':'alt','alt_r':'alt','win':'cmd','esc':'esc','return':'enter','pageup':'page_up','pagedown':'page_down'}
     def key(self,name,down):
-        aliases={'ctrl_l':'ctrl','ctrl_r':'ctrl','shift_l':'shift','shift_r':'shift','alt_l':'alt','alt_r':'alt','win':'cmd','esc':'esc','return':'enter','pageup':'page_up','pagedown':'page_down'}
-        if name.startswith('vk:'):
-            from pynput.keyboard import KeyCode
-            key=KeyCode.from_vk(int(name[3:]))
-        else:
-            key=getattr(self.Key,aliases.get(name,name),None) or name
+        key=name if name.startswith('vk:') else self.ALIASES.get(name,name)
+        if down:
+            self.stopped()
         (self.keys.press if down else self.keys.release)(key)
-        if down:self.held.add(key)
-        else:self.held.discard(key)
+        if down:self.held[key]=None
+        else:self.held.pop(key,None)
+    def chord(self,names,down):
+        """12-22 (complex 20-node check): every key of a chord in one
+        SendInput, downs in order, ups reversed. Stop is checked once before:
+        a stop between two downs sent Ctrl alone (down, then up at the stop),
+        which reaches the window as a lone modifier (Alt or Win opens a menu)."""
+        from win_input import key_inputs,send
+        keys=[name if name.startswith('vk:') else self.ALIASES.get(name,name) for name in names]
+        if not down:
+            keys=keys[::-1]
+        if down:
+            self.stopped()
+        items=[item for key in keys for item in key_inputs(key,down)]
+        sent=send(*items)
+        if down:
+            for key in keys:self.held[key]=None
+        elif sent==len(items):
+            for key in keys:self.held.pop(key,None)
+        if sent!=len(items):
+            # Not all of it went out: let go of all of it; what could not be
+            # let go stays listed, so release() tries again (T92).
+            ups=[item for key in (keys[::-1] if down else keys) for item in key_inputs(key,False)]
+            if send(*ups)==len(ups):
+                for key in keys:self.held.pop(key,None)
+            raise InputBlocked(f'키 입력 전달 실패 · {sent}/{len(items)}')
     def release(self):
-        for k in list(self.held):
+        # Reversed: a chord's main key before its modifiers (12-22).
+        for k in reversed(list(self.held)):
             try:self.keys.release(k)
             except Exception:pass
         self.held.clear()

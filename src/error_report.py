@@ -8,6 +8,7 @@ Nothing is sent anywhere. Screen images and typed text are not written.
 """
 import logging
 import logging.handlers
+import errno
 import json
 import os
 import re
@@ -15,13 +16,13 @@ import threading
 import traceback
 from pathlib import Path
 
-from automation_errors import CaptureError, ElevatedWindow, InputBlocked, PointerMoved, TargetUnavailable, WindowMissing
+from automation_errors import CaptureError, ElevatedWindow, InputBlocked, NoWindowForKeys, PointerMoved, TargetUnavailable, WindowMissing
 
 _HANGUL = re.compile('[가-힣]')
 _CODES = re.compile(r'\s*\((?:오류|error|errno|code)?\s*-?\d+(?:/\d+)?\)', re.IGNORECASE)
 _INTERNAL = (KeyError, TypeError, AttributeError, IndexError, NameError, ZeroDivisionError,
              AssertionError, UnboundLocalError, RecursionError)
-GENERIC = '예상하지 못한 문제가 생겼습니다. 이 컴퓨터에 기록을 남겼습니다.'
+GENERIC = '잘 되지 않았어요. 다시 시도해 주세요.'      # what to do, never that something was written down (12-24)
 
 _lock = threading.Lock()
 _logger = None
@@ -79,31 +80,34 @@ def public_message(error):
     if isinstance(error, TimeoutError) and _own_text(error):
         return _own_text(error)
     if isinstance(error, WindowMissing):
-        return '대상 창을 찾을 수 없습니다. 창이 열려 있는지 확인하세요.'
+        return '누르거나 입력할 창을 찾을 수 없어요. 창이 열려 있는지 확인하세요.'
     if isinstance(error, CaptureError):
-        return '화면을 읽을 수 없습니다. 잠금 화면이나 보안 화면이 떠 있지 않은지 확인하세요.'
+        return '화면을 읽을 수 없어요. 잠금 화면이나 보안 화면이 떠 있지 않은지 확인하세요.'
     if isinstance(error, ElevatedWindow):
-        return ('대상 창이 관리자 권한으로 실행 중이라 입력을 보낼 수 없습니다. '
+        return ('누르거나 입력할 창이 관리자 권한으로 실행 중이라 입력을 보낼 수 없어요. '
                 'Image Macro도 마우스 오른쪽 버튼 → "관리자 권한으로 실행"으로 여세요.')
+    if isinstance(error, NoWindowForKeys):
+        return '키를 받을 창이 없어 누르지 않았어요. 키를 받을 창을 한 번 누른 뒤 실행하세요.'
     if isinstance(error, InputBlocked):
-        return ('마우스·키보드 입력이 막혔습니다. 관리자 권한으로 실행된 프로그램이나 '
-                '잠금 화면이 막고 있을 수 있습니다.')
+        return ('마우스·키보드 입력이 막혔어요. 관리자 권한으로 실행된 프로그램이나 '
+                '잠금 화면이 막고 있을 수 있어요.')
     if isinstance(error, PointerMoved):
-        return '마우스가 움직여서 클릭하지 않았습니다.'
+        return '마우스가 움직여서 클릭하지 않았어요.'
     if isinstance(error, TargetUnavailable):
-        return '대상 창이 가려져 있거나 사용할 수 없습니다.'
+        return '누르거나 입력할 창이 다른 창에 가려져 있거나 지금은 쓸 수 없어요.'
     if isinstance(error, PermissionError):
-        return '파일에 접근할 권한이 없습니다. 다른 폴더를 고르거나 파일이 열려 있지 않은지 확인하세요.'
+        return '파일에 접근할 권한이 없어요. 다른 폴더를 고르거나 파일이 열려 있지 않은지 확인하세요.'
     if isinstance(error, (FileNotFoundError, IsADirectoryError)):
-        return '파일을 찾을 수 없습니다.'
+        return '파일을 찾을 수 없어요.'
     if isinstance(error, (json.JSONDecodeError, UnicodeDecodeError)):
-        return '프로젝트 파일이 손상되었거나 Image Macro 파일이 아닙니다.'
+        return '작업 파일이 손상되었거나 Image Macro 파일이 아니에요.'
     if isinstance(error, MemoryError):
-        return '메모리가 부족합니다. 다른 프로그램을 닫고 다시 시도하세요.'
+        return '메모리가 부족해요. 다른 프로그램을 닫고 다시 시도하세요.'
     if isinstance(error, _INTERNAL):
         return GENERIC
     if isinstance(error, OSError):
-        return GENERIC
+        full = error.errno == errno.ENOSPC or getattr(error, 'winerror', None) in (39, 112)
+        return '디스크에 남은 공간이 없어요. 공간을 비우거나 다른 드라이브에 저장하세요.' if full else GENERIC
     return _own_text(error) or GENERIC
 
 

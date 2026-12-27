@@ -1,13 +1,14 @@
 """Screen selection and window-relative coordinates on Windows."""
 import ctypes
 from ctypes import wintypes as win
+import gc
 import os
 import time
 import tkinter as tk
-from tkinter import messagebox
 
 from PIL import ImageTk
 import desktop
+import message_box as messagebox
 from selection_capture import capture_visible_desktop
 from automation_errors import TargetUnavailable
 from error_report import report
@@ -84,7 +85,7 @@ def screen_point(x, y, origin=None):
         return pt.x, pt.y
     point = win.POINT(int(x), int(y))
     if not user.ClientToScreen(origin, ctypes.byref(point)):
-        raise RuntimeError('기록한 창의 위치를 읽을 수 없습니다.')
+        raise RuntimeError('기록한 창의 위치를 읽을 수 없어요.')
     return point.x, point.y
 
 
@@ -124,7 +125,7 @@ def find_window(anchor):
                 return True
             user.EnumWindows(collect,0)
             if len(candidates)>1:
-                raise RuntimeError(f'대상 창이 여러 개입니다 · 클릭 위치를 다시 지정하세요 · {anchor["title"]}')
+                raise RuntimeError(f'대상 창이 여러 개예요 · 클릭 위치를 다시 지정하세요 · {anchor["title"]}')
             hwnd=candidates[0] if candidates else None
         if not hwnd:
             raise TargetUnavailable(f'기록한 창을 열어 주세요 · {anchor["title"]}')
@@ -166,7 +167,7 @@ def resolve(anchor,require_visible=True,*,activate=False,wait_if_covered=None):
         wait_if_covered(*point)
     hit = pointer_window(*point)
     if require_visible and (not hit or hit['handle'] != hwnd):
-        raise TargetUnavailable(f'기록한 위치가 다른 창에 가려져 있습니다 · {anchor["title"]}')
+        raise TargetUnavailable(f'기록한 위치가 다른 창에 가려져 있어요 · {anchor["title"]}')
     return point
 
 
@@ -176,19 +177,71 @@ def exclude(widget, value=True):
     return bool(user.SetWindowDisplayAffinity(hwnd, 0x11 if value else 0))
 
 
-def select_screen(app, mode, callback):
-    app.withdraw()
+def hide(window):
+    """Off the screen at once. Windows lets a window fade away, and what is
+    read from the screen meanwhile still shows it (12-25): no fading for this
+    one, and for what belongs to it."""
+    put, handles = ctypes.windll.dwmapi.DwmSetWindowAttribute, []
+    try:
+        for w in (window, *(w for w in window.winfo_children() if isinstance(w, tk.Toplevel))):
+            handles.append(win.HWND(user.GetAncestor(w.winfo_id(), 2)))
+        for h in handles:
+            put(h, 3, ctypes.byref(ctypes.c_int(1)), 4)
+        window._root().after(900, lambda: [put(h, 3, ctypes.byref(ctypes.c_int(0)), 4) for h in handles])
+    except (AttributeError, OSError, tk.TclError):
+        pass
+    window.withdraw()
+
+
+def when_gone(app, area, then, longest=.6):
+    """then() as soon as the hidden windows have left the screen: the place
+    where they stood no longer changes. A video behind them ends the wait
+    after `longest` seconds."""
+    from desktop_capture import capture_rectangle
+    began, before = time.monotonic(), None
+
+    def look():
+        nonlocal before
+        try:
+            for _ in range(2):
+                ctypes.windll.dwmapi.DwmFlush()
+            now = capture_rectangle(*area).tobytes() if area else b''
+        except Exception:
+            now = None                      # not readable: the longest wait
+        if now is not None and now == before or time.monotonic() - began > longest:
+            then()
+            return
+        before = now
+        app.after(25, look)
+    app.after(40, look)
+
+
+def shown_area(window):
+    """The part of the monitors this window covers, or None."""
+    x, y, w, h = desktop.bounds()
+    left, top = max(x, window.winfo_rootx()), max(y, window.winfo_rooty())
+    right, low = min(x + w, window.winfo_rootx() + window.winfo_width()), min(y + h, window.winfo_rooty() + window.winfo_height())
+    return (left, top, right - left, low - top) if window.winfo_viewable() and right - left > 1 and low - top > 1 else None
+
+
+TRACED = ('drag', 'path')      # what is drawn with the button held
+
+
+def select_screen(app, mode, callback, cancelled=lambda: None):
+    """callback(...) with what was chosen; cancelled() after Esc or an error."""
+    area = shown_area(app)
+    hide(app)
     app.update_idletasks()
 
     def start():
         try:
             x, y, w, h = desktop.bounds()
-            ctypes.windll.dwmapi.DwmFlush()
             displays = desktop.monitors()
             frame = capture_visible_desktop((x, y, w, h), displays)
         except Exception as err:
             app.deiconify()
             messagebox.showerror('화면 선택', report('화면 선택', err), parent=app)
+            cancelled()
             return
         overlay = tk.Toplevel(app)
         overlay.withdraw()
@@ -206,73 +259,57 @@ def select_screen(app, mode, callback):
             photo=ImageTk.PhotoImage(tile,master=overlay)
             overlay.photos.append(photo)
             canvas.create_image(left,top,image=photo,anchor='nw')
-        msg = {'image':'이미지로 찾을 부분을 둘러싸세요',
-               'point':'다시 누를 위치를 한 번 찍으세요',
-               'drag':'시작점에서 끝점까지 끌어 놓으세요',
-               'scroll':'대상 창 위에서 휠을 굴리세요. Enter로 적용'}[mode]
-        mx, my = screen_point(0, 0)
-        display = next((m['rect'] for m in displays
-                        if m['rect'][0] <= mx < m['rect'][0]+m['rect'][2]
-                        and m['rect'][1] <= my < m['rect'][1]+m['rect'][3]), (x,y,w,h))
-        left, top = display[0]-x, display[1]-y
-        canvas.create_rectangle(left+16,top+16,left+475,top+63,fill='#14243d',outline='')
-        canvas.create_text(left+32,top+39,text=msg+'   ·   Esc 취소',anchor='w',
-                           fill='white',font=('맑은 고딕',12,'bold'))
         overlay.update_idletasks()
         start_point = None
         marker = None
         drag_path = []
+        drawn = []              # x, y, x, y … of the line on the screen
         drag_started = 0
 
         def xy():
             px, py = screen_point(0, 0)
             return px-x, py-y
 
-        wheel_delta = 0
-        wheel_point = None
-
-        def wheel(event):
-            nonlocal wheel_delta, wheel_point
-            if wheel_point is None:
-                wheel_point = xy()
-            wheel_delta += int(event.delta / 120)
-            canvas.delete('wheel')
-            canvas.create_text(left+16,top+82,text=f'휠 입력 {wheel_delta:+d}칸 · Enter 적용',
-                               anchor='w',fill='#2454d0',font=('맑은 고딕',12,'bold'),tags='wheel')
-
-        def commit_wheel(_):
-            if wheel_delta and wheel_point is not None:
-                point = wheel_point[0]+x,wheel_point[1]+y
-                overlay.destroy()
-                callback(frame,(x,y),[point,point],wheel_delta)
-                app.deiconify()
+        from pointer_hint import Hint
+        hint = Hint(canvas,mode,[(a-x,b-y,a-x+c,b-y+d) for a,b,c,d in (m['rect'] for m in displays)] or [(0,0,w,h)])
+        hint.follow(*xy())
+        canvas.bind('<Motion>',lambda _:hint.follow(*xy()))
 
         def down(_):
             nonlocal start_point, marker, drag_started
-            if mode == 'scroll':
-                return
+            hint.hide()
             start_point = xy()
             canvas.delete('pick')
             if mode == 'image':
-                marker = canvas.create_rectangle(*start_point,*start_point,outline='#388cff',width=3,tags='pick')
-            elif mode == 'drag':
+                marker = canvas.create_rectangle(*start_point,*start_point,outline='#0F5CE8',width=3,tags='pick')
+            elif mode in TRACED:
                 drag_path.clear()
+                drawn[:] = start_point
                 drag_started = time.monotonic()
-                marker = canvas.create_line(*start_point,*start_point,fill='#388cff',width=3,arrow='last',tags='pick')
+                marker = canvas.create_line(*start_point,*start_point,fill='#0F5CE8',width=4,arrow='last',
+                                            capstyle='round',joinstyle='round',tags='pick')
+                r = 7                       # where the way begins
+                canvas.create_oval(start_point[0]-r,start_point[1]-r,start_point[0]+r,start_point[1]+r,
+                                   fill='#169650',outline='white',width=2,tags='pick')
 
         def move(_):
             if marker and start_point is not None:
                 px,py=xy()
-                canvas.coords(marker,*start_point,px,py)
-                if mode=='drag':
+                if mode in TRACED:          # the way as it is drawn, not a straight line
+                    if abs(px-drawn[-2])+abs(py-drawn[-1])>=2:
+                        drawn.extend((px,py))
+                        canvas.coords(marker,*(drawn if len(drawn)>=4 else (*drawn,px,py)))
                     elapsed=time.monotonic()-drag_started
                     if not drag_path or elapsed-drag_path[-1][1]>=.016:
                         drag_path.append(((px+x,py+y),elapsed))
+                else:
+                    canvas.coords(marker,*start_point,px,py)
 
         def finish(_=None):
             if _ is None or start_point is None:
                 overlay.destroy()
                 app.deiconify()
+                cancelled()
                 return
             end = xy()
             a, b = start_point, end
@@ -284,11 +321,11 @@ def select_screen(app, mode, callback):
                 result = (frame.crop((x0,y0,x1,y1)),(x0+x,y0+y,x1-x0,y1-y0))
                 cx, cy = x+(x0+x1)//2, y+(y0+y1)//2
                 try:
-                    from window_scope import describe, handle_at
+                    from window_scope import describe, handle_at, rect_of
                     handle = handle_at(cx, cy)
-                    window = describe(handle) if handle else None
+                    window, around = (describe(handle), rect_of(handle)) if handle else (None, None)
                 except Exception:
-                    handle = window = None
+                    handle = window = around = None
                 overlay.destroy()
                 control = None
                 if handle:
@@ -300,26 +337,29 @@ def select_screen(app, mode, callback):
                         control = None
                 # The capture dialog checks the new image against this screen.
                 app.last_selection = dict(frame=frame, origin=(x,y), displays=displays,
-                                          rect=result[1], window=window, control=control)
+                                          rect=result[1], window=window, control=control, window_rect=around)
                 app.deiconify()
                 callback(*result)
+                app.last_selection = None   # a picture of all monitors: only who took it keeps it
             else:
+                if mode == 'drag' and max(abs(b[0]-a[0]),abs(b[1]-a[1])) < 4:
+                    canvas.delete('pick')       # only a click: a drag from a place to itself was made of it (12-27)
+                    hint.follow(*b)
+                    return
                 overlay.destroy()
                 points = [(p[0]+x,p[1]+y) for p in (a,b)]
-                if mode=='drag':
-                    drag_path.append((points[-1],time.monotonic()-drag_started))
-                    callback(frame,(x,y),points,path=drag_path)
-                else:
-                    callback(frame,(x,y),points)
-                app.deiconify()
+                try:
+                    if mode in TRACED:
+                        drag_path.append((points[-1],time.monotonic()-drag_started))
+                        callback(frame,(x,y),points,path=drag_path)
+                    else:
+                        callback(frame,(x,y),points)
+                finally:
+                    app.deiconify()         # whatever went wrong: the windows never stay away (T133)
 
-        if mode=='scroll':
-            overlay.bind('<MouseWheel>',wheel)
-            overlay.bind('<Return>',commit_wheel)
-        else:
-            canvas.bind('<Button-1>',down)
-            canvas.bind('<B1-Motion>',move)
-            canvas.bind('<ButtonRelease-1>',finish)
+        canvas.bind('<Button-1>',down)
+        canvas.bind('<B1-Motion>',move)
+        canvas.bind('<ButtonRelease-1>',finish)
         overlay.bind('<Escape>',lambda _:finish())
         overlay.deiconify()
         overlay.update_idletasks()
@@ -328,7 +368,7 @@ def select_screen(app, mode, callback):
         if not hwnd or not user.SetWindowPos(hwnd,-1,x,y,w,h,0x0050):
             overlay.destroy()
             app.deiconify()
-            messagebox.showerror('화면 선택','선택창을 화면 맨 위에 표시할 수 없습니다.',parent=app)
+            messagebox.showerror('화면 선택','선택창을 화면 맨 위에 표시할 수 없어요.',parent=app)
             return
         user.SetForegroundWindow(hwnd)
         overlay.focus_force()
@@ -352,10 +392,14 @@ def select_screen(app, mode, callback):
             raise_timer = overlay.after(90,keep_above)
 
         def stop_raising(event):
-            if event.widget == overlay and raise_timer is not None:
+            if event.widget != overlay:
+                return
+            if raise_timer is not None:
                 overlay.after_cancel(raise_timer)
+            overlay.photos.clear()          # as large as all monitors: not left until Python tidies up by itself
+            app.after(400, gc.collect)
 
         overlay.bind('<Destroy>', stop_raising, add='+')
         raise_timer = overlay.after(90,keep_above)
 
-    app.after(100,start)
+    when_gone(app, area, start)

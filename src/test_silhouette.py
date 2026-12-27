@@ -45,12 +45,12 @@ class VideoSilhouetteTests(unittest.TestCase):
         def paragraph(word):
             image = Image.new('RGB',(408,129),'#f5f7fb')
             draw = ImageDraw.Draw(image)
-            for index,line in enumerate(('화면에서 대상을 찾습니다.',f'버튼을 누르면 작업이 {word}.',
-                                         '다음 단계까지 계속 진행합니다.')):
+            for index,line in enumerate(('화면에서 대상을 찾아요.',f'버튼을 누르면 작업이 {word}.',
+                                         '다음 단계까지 계속 진행해요.')):
                 draw.text((14,13+index*33),line,font=font,fill='#182539')
             return image
 
-        source = paragraph('시작됩니다')
+        source = paragraph('시작돼요')
         model = Model(source)
         for scale in (.8,.9,1.1,1.25,4/3):
             with self.subTest(scale=scale):
@@ -64,7 +64,7 @@ class VideoSilhouetteTests(unittest.TestCase):
                 self.assertEqual(result.get('method'),'scaled_rgb',result)
                 self.assertEqual(result['box'],(151,97,*size))
                 self.assertTrue(recheck(frame,model,result,.9,(.5,.5))['found'])
-                frame.paste(paragraph('중지됩니다').resize(size,Image.Resampling.LANCZOS),(151,97))
+                frame.paste(paragraph('중지돼요').resize(size,Image.Resampling.LANCZOS),(151,97))
                 self.assertFalse(recheck(frame,model,result,.9,(.5,.5))['found'])
                 if quick:
                     self.assertFalse(self.search(frame,model)['found'])

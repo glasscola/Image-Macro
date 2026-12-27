@@ -3,7 +3,8 @@ import os
 import threading
 import time
 
-from pynput import keyboard, mouse
+import path_group
+from win_input import KeyboardListener, MouseListener
 from screen_ui import attach, executable, pointer_window, user, window_info
 from desktop import capture, MOUSE_BUTTON_LABELS
 from keyboard_ime import VK_HANGUL, korean_mode
@@ -38,11 +39,21 @@ class Recorder:
         self.last_move = 0
         self.path = []
         self.path_window = None
-        self.keyboard = keyboard.Listener(on_press=lambda k:self.key(k,True),
-                                          on_release=lambda k:self.key(k,False))
-        self.mouse = mouse.Listener(on_click=self.click,on_move=self.move,on_scroll=self.scroll)
+        # Where the pointer went over this program's own window: part of the
+        # path once it leaves it, dropped when the recording ends there (the
+        # way to '녹화 끝내기').
+        self.over = []
+        self.keyboard = KeyboardListener(on_press=lambda k:self.key(k,True),
+                                         on_release=lambda k:self.key(k,False))
+        self.mouse = MouseListener(on_click=self.click,on_move=self.move,on_scroll=self.scroll)
         self.keyboard.start()
-        self.mouse.start()
+        try:
+            self.mouse.start()
+        except Exception:
+            # Review T53: a keyboard hook left running would record every key
+            # twice in the next recording.
+            self.keyboard.stop()
+            raise
 
     def stop(self):
         with self.lock:
@@ -63,14 +74,31 @@ class Recorder:
             self.events = []
 
     def flush_path(self):
+        self.over=[]
         if not self.path:
             return
         events=self.path
         self.path=[]
-        duration=sum(e['delay'] for e in events[1:])
-        self.emit(f'마우스 이동 · {duration:.2f}초',events,None,
+        self.emit(path_group.NAME,events,None,
                   (self.path_window or {}).get('title',''))
         self.path_window=None
+
+    def add_point(self,x,y,now,window):
+        """One more point of the path, at most one in 12 ms."""
+        event=dict(type='move',x=int(x),y=int(y))
+        if len(self.path)>=path_group.MAX_PATH_POINTS:
+            self.flush_path()
+        if len(self.path)>1 and now-self.last_move<.012:
+            # Keep the newest end point while limiting samples per second.
+            prior=self.path[-1]['delay']
+            self.path[-1]=dict(event,delay=prior+now-self.last)
+            self.last=now
+            return
+        self.last_move=now
+        event['delay']=min(3600,max(0,now-self.last))
+        self.last=now
+        self.path.append(event)
+        self.path_window=window
 
     def key(self,key,down):
         name = key_name(key)
@@ -167,26 +195,21 @@ class Recorder:
                 return
             window=pointer_window(x,y)
             if window and window['pid']==os.getpid():
-                self.flush_path()
+                if self.path and (not self.over or now-self.over[-1][2]>=.012) and len(self.over)<path_group.MAX_PATH_POINTS:
+                    self.over.append((x,y,now))
                 return
-            if self.path and (now-self.last>.20 or len(self.path)>=300):
-                self.flush_path()
-            if len(self.path)>1 and now-self.last_move<.012:
-                # Keep the newest end point while limiting samples per second.
-                prior=self.path[-1]['delay']
-                self.path[-1]=dict(event,delay=prior+now-self.last)
-                self.last=now
-                return
-            self.last_move=now
-            if self.held:
+            if self.held:              # a key is down: the way belongs to its step
+                self.last_move=now
                 self.step(event,now)
-            else:
-                event['delay']=min(3600,max(0,now-self.last))
-                self.last=now
-                self.path.append(event)
-                self.path_window=window
+                return
+            over,self.over=self.over,[]
+            for ox,oy,when in over:
+                self.add_point(ox,oy,when,self.path_window)
+            self.add_point(x,y,now,window)
 
     def scroll(self,x,y,dx,dy):
+        if not self.active:
+            return      # ending: no window question while stop() waits for this thread
         with self.lock:
             window = pointer_window(x,y)
             if self.active and (not window or window['pid']!=os.getpid()):

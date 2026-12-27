@@ -12,7 +12,7 @@ class MouseCleanupTests(unittest.TestCase):
         self.input.mouse = Mock()
         self.input.keys = Mock()
         self.input.buttons = SimpleNamespace(left='left', right='right', middle='middle', x1='x1', x2='x2')
-        self.input.held = set()
+        self.input.held = {}
         self.input.held_buttons = set()
         self.input.move_to = Mock()
         self.flags = []
@@ -36,6 +36,26 @@ class MouseCleanupTests(unittest.TestCase):
         self.input.release()
         self.assertEqual(self.flags, [2, 4])
         self.input.mouse.release.assert_not_called()
+
+    def test_the_move_goes_out_together_with_the_press(self):
+        # 12-27: the user moving the mouse between the two had it pressed where their pointer was
+        del self.input.move_to
+        self.input.mouse.position = (20, 30)
+        rows = []
+
+        def send(count, events, _size):
+            rows.append([(events[i].mouse.flags, events[i].mouse.dx, events[i].mouse.dy) for i in range(count)])
+            return count
+        self.api.SendInput.side_effect = send
+        with patch('desktop.bounds', return_value=(-100, 0, 1000, 500)):
+            self.input.click_at(20, 30, 'left')
+            self.input.mouse_button('left', True)            # no place of its own: where the pointer is
+            self.input.place = (899, 499)
+            self.input.mouse_button('left', False)
+        self.assertEqual([[flags for flags, *_ in row] for row in rows], [[0xC001, 2, 4], [2], [0xC001, 4]])
+        for (_, x, y), at in ((rows[0][0], (20, 30)), (rows[2][0], (899, 499))):
+            self.assertEqual((x * 1000 // 65536 - 100, y * 500 // 65536), at)
+        self.assertFalse(self.input.held_buttons)
 
     def test_configured_right_click_is_preserved(self):
         self.input.click_at(20, 30, 'right')

@@ -9,8 +9,10 @@ so a folder left just before this start goes too):
   - only folders older than MIN_AGE (a start in progress is never touched),
   - only folders not in use: the folder is renamed first, and Windows refuses
     to rename a folder whose files are open, so a running copy keeps its files.
-A renamed folder (<name>-old) whose removal was cut short (the program closed
-meanwhile) is finished at the next clean.
+A renamed folder (<name>-imagemacro-old) whose removal was cut short (the
+program closed meanwhile) is finished at the next clean. (12-22: the plain
+'-old' of earlier versions is a name another program may use too: such a
+folder goes only with this program's files in it, or empty.)
 """
 import os
 import shutil
@@ -22,7 +24,8 @@ from pathlib import Path
 
 MARKERS = ('image-macro.ico', 'tkinterdnd2')
 MIN_AGE = 60.0
-PARKED = '-old'
+PARKED = '-imagemacro-old'
+LEGACY_PARKED = '-old'
 
 
 def ours(folder):
@@ -42,6 +45,17 @@ def clean(temp=None, own=None, now=None):
     for folder in candidates:
         if folder.name.endswith(PARKED):
             shutil.rmtree(folder, ignore_errors=True)  # only clean() makes these names
+            if not folder.exists():
+                removed.append(folder.name)
+            continue
+        if folder.name.endswith(LEGACY_PARKED):
+            # Another program's _MEI…-old folder is never ours to remove.
+            try:
+                if not ours(folder) and any(folder.iterdir()):
+                    continue
+            except OSError:
+                continue
+            shutil.rmtree(folder, ignore_errors=True)
             if not folder.exists():
                 removed.append(folder.name)
             continue

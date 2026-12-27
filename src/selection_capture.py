@@ -8,7 +8,7 @@ import desktop
 
 def capture_visible_desktop(bounds, displays):
     if not displays:
-        raise RuntimeError('캡처할 모니터를 찾을 수 없습니다.')
+        raise RuntimeError('캡처할 모니터를 찾을 수 없어요.')
     x, y, width, height = bounds
     result = Image.new('RGB', (width, height))
     for monitor in displays:
@@ -20,7 +20,7 @@ def capture_visible_desktop(bounds, displays):
             time.sleep(.035)
         else:
             raise RuntimeError(
-                '모니터 화면이 검게 읽혀 캡처 선택을 열 수 없습니다. '
+                '모니터 화면이 검게 읽혀 캡처 선택을 열 수 없어요. '
                 '대상 화면이 보이는 상태에서 다시 캡처해 주세요.'
             )
         result.paste(frame, (left - x, top - y))

@@ -20,6 +20,7 @@ def runner_for(s, window=None):
     runner = core.Runner.__new__(core.Runner)
     runner.scope_override, runner.scope_notes, runner.emit = set(), set(), Mock()
     runner.layout = lambda: (DESKTOP, DISPLAYS, lambda spec: window)
+    runner.p = {}
     return runner
 
 
@@ -31,9 +32,10 @@ class ScopeTest(unittest.TestCase):
         self.assertTrue(core.scoped(s))
         self.assertEqual(core.Runner.area(runner_for(s), s), (1920, 0, 1280, 1024))
         s['monitor'] = '\\\\.\\DISPLAY7'
+        # P0-01: a missing monitor never widens the search to every monitor.
         runner = runner_for(s)
-        self.assertIsNone(core.Runner.area(runner, s))
-        runner.emit.assert_called_once()
+        with self.assertRaises(core.WindowMissing):
+            core.Runner.area(runner, s)
 
     def test_drawn_boundary_follows_its_window(self):
         s = core.step('image')
@@ -93,6 +95,7 @@ class DirtyTest(unittest.TestCase):
         appeared = empty.copy()
         appeared.paste(target, (420, 260))
         holder = type('R', (), {})()
+        holder.unread = lambda *a: core.Runner.unread(holder, *a)
         holder.probe_cache = threading.local()
         regions = [dict(rect=(0, 0, empty.width, empty.height), dpi=96, device='t')]
         s = dict(scales=[.8, .9, 1., 1.1, 1.2], threshold=.9, offset=[.5, .5])

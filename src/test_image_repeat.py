@@ -43,7 +43,7 @@ class ImageRepeatTests(unittest.TestCase):
         self.first['repeat_while_visible']=True
         runner=self.runner()
         runner.sleep=Mock()
-        uncertain=dict(found=False,status='ambiguous',reason='후보가 여러 곳입니다.')
+        uncertain=dict(found=False,status='ambiguous',reason='후보가 여러 곳이에요.')
         absent=dict(found=False,status='not_found')
         runner.probe=Mock(side_effect=[uncertain]*25+[absent,absent])
         runner.run()
@@ -162,6 +162,16 @@ class ImageRepeatTests(unittest.TestCase):
         self.assertEqual(runner.probe.call_count,3)
         self.assertEqual([c.args[1] for c in self.output.call_args_list],['A','B','A','B'])
 
+    def test_with_a_second_step_it_still_waits_until_the_picture_was_gone(self):
+        self.project['repeat_on_reappear']=True         # 12-27: 7 clicks in 8 s on a button that never went
+        self.project['workflow_repeats']=2
+        runner=self.runner()
+        miss=dict(found=False,status='not_found')
+        runner.probe.side_effect=[dict(found=True,point=(1,1)),miss,miss]
+        runner.run()
+        self.assertEqual(runner.probe.call_count,3)
+        self.assertEqual([c.args[1] for c in self.output.call_args_list],['A','B','C']*2)
+
     def test_next_image_takes_priority_while_first_is_still_visible(self):
         self.first.update(repeat_while_visible=True,advance_on_next=True)
         other=dict(core.step('image'),image='target',image_action='actions',
@@ -203,6 +213,27 @@ class ImageRepeatTests(unittest.TestCase):
         self.assertEqual(runner.wait_image_candidate.call_count,2)
         self.assertEqual(runner.carried,(following['id'],detected))
 
+    def test_gone_for_less_time_than_one_look_over_the_screen_takes(self):
+        """12-27: away for 1.2 s, one whole look took 1.6 s; it was back at the second one and never clicked again."""
+        absent=dict(found=False,status='not_found')
+        before=dict(found=True,status='found',box=(10,10,20,20),point=(20,20))
+        moved=dict(before,box=(90,90,20,20),point=(100,100))
+        there=(20,20)
+        for looks,whole,gone in (
+                ([None,None,None,there],[absent],True),             # away, nowhere else, and back
+                ([None,None,there],[],False),                       # a moment only: pressed, drawn anew
+                ([None,None,None],[moved],False),                   # it stands somewhere else
+                ([None,None,None,None],[absent,moved],False),       # the first look over the screen missed it
+                ([None,None,None,None],[absent,absent],True)):
+            with self.subTest(looks=looks,whole=len(whole)):
+                runner=self.runner()
+                runner.native_capture=True
+                runner.sleep=Mock()
+                runner.confirm_target=Mock(side_effect=looks)
+                runner.probe=Mock(side_effect=whole)
+                self.assertEqual(runner.verify_disappearance(self.first,before) is None,gone)
+                self.assertEqual((runner.confirm_target.call_count,runner.probe.call_count),(len(looks),len(whole)))
+
     def test_visible_group_checks_for_duplicate_outside_previous_click_location(self):
         runner=self.runner()
         runner.confirm_target=Mock(return_value=(10,10))
@@ -227,7 +258,7 @@ class ImageRepeatTests(unittest.TestCase):
         found=runner.verify_disappearance(runner.top_steps[0],{})
         self.assertTrue(found['found'])
         self.assertEqual(capture.call_count,3)
-        self.emit.assert_any_call('waiting',(self.first['id'],0,'capture_error','화면을 읽을 수 없습니다'))
+        self.emit.assert_any_call('waiting',(self.first['id'],0,'capture_error','화면을 읽을 수 없어요'))
 
     def test_second_image_click_uses_fresh_location(self):
         runner=self.runner()

@@ -1,38 +1,18 @@
 """Run independent workflows over one desktop capture session and input gate."""
-from collections import deque
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import contextmanager
-from threading import Condition, Event
+from threading import Event, Lock
 from time import monotonic
+import weakref
 
 import core
+import watch_board
 from desktop import bounds
 from macro_tabs import tab_project
 from runtime_capture import RuntimeCapture
 from error_report import report
 
 
-class InputGate:
-    def __init__(self):
-        self.condition = Condition()
-        self.waiters = deque()
-
-    @contextmanager
-    def turn(self, cancel):
-        ticket = object()
-        with self.condition:
-            self.waiters.append(ticket)
-        try:
-            with self.condition:
-                while self.waiters[0] is not ticket and not cancel.is_set():
-                    self.condition.wait(.025)
-                if cancel.is_set():
-                    raise core.Halt()
-            yield
-        finally:
-            with self.condition:
-                self.waiters.remove(ticket)
-                self.condition.notify_all()
+from input_gate import InputGate, WindowGates  # noqa: E402  (moved, 12-22)
 
 
 class SharedCapture:
@@ -55,7 +35,7 @@ class SharedCapture:
         if rect != self.rect or monotonic() - self.sampled >= .012:
             frame = self.capture.read(scope, fallback)
             if frame.size != tuple(rect[2:]) or bounds() != layout:
-                raise core.CaptureError('화면 배치 변경 중 · 캡처를 다시 확인합니다')
+                raise core.CaptureError('화면 배치 변경 중 · 캡처를 다시 확인해요')
             if self.frame is not frame or self.rect != rect:
                 self.crops.clear()
             self.rect, self.frame, self.sampled = rect, frame, monotonic()
@@ -83,12 +63,30 @@ class SharedCapture:
             self.crops.clear()
 
 
+class StopAll(Event):
+    """The stop of every tab. Each tab has its own besides: a node work that ended with an error set the shared one, and
+    the other tabs stopped with it (T131)."""
+
+    def __init__(self):
+        super().__init__()
+        self.tabs = []
+
+    def one(self):
+        self.tabs.append(Event())
+        return self.tabs[-1]
+
+    def set(self):
+        super().set()
+        for tab in self.tabs:
+            tab.set()
+
+
 class ParallelRun:
     def __init__(self, project, indices, emit, *, editor_at,
-                 capture=None, output=None):
+                 capture=None, output=None, manual=False):
         core.validate(project)
         self.emit = emit
-        self.cancel = Event()
+        self.cancel = StopAll()
         self.paused = Event()
         self.states = {}
         self.runners = {}
@@ -98,21 +96,55 @@ class ParallelRun:
                   if step['image'] or step['watch']}
         common_roi = next(iter(scopes)) if len(scopes) == 1 else None
         self.capture = SharedCapture(common_roi) if capture is None else None
-        gate = InputGate()
+        manual = manual and output is None
+        gate = WindowGates() if manual else InputGate()      # v69: a line per window, or one for the real mouse
+        # The tabs reach this run through a weak reference (12-22, T70): with
+        # a plain closure each tab's emit held the run and the run held its
+        # tabs, so a finished two-tab run and both tabs' screens stayed until
+        # Python's full collection ran (piled up over stops and starts).
+        me = weakref.ref(self)
+
+        def emit_for(index):
+            def emit(kind, value):
+                run = me()
+                if run is not None:
+                    run.event(index, kind, value)
+            return emit
         try:
             for index, view in views.items():
                 keys = {key for step in core.walk(view['steps']) for key in core.step_images(step)}
                 view['images'] = {key: value for key, value in project['images'].items() if key in keys}
-                runner = core.Runner(view, lambda kind,value,i=index: self.event(i,kind,value),
+                runner = watch_board.make_runner(view, emit_for(index),
                                      capture, output, editor_at=editor_at,
-                                     shared_capture=self.capture, input_gate=gate, validated=True)
-                runner.cancel = self.cancel
+                                     shared_capture=self.capture, input_gate=gate, validated=True, manual=manual)
+                runner.cancel = self.cancel.one()
                 runner.paused = self.paused
                 self.runners[index] = runner
+                if manual:
+                    runner.mouse_tag = f'{index + 1}-'
+                    runner.input.label = runner.mouse_tag + '1'
+            self.join_boards()
         except Exception:
             if self.capture is not None:
                 self.capture.close()
             raise
+
+    def join_boards(self):
+        """v69: the watch boards of all tabs know each other's places and
+        clicks: one button is clicked by the first node to take it, whatever
+        tab it is in, and a place one node works on is nobody else's."""
+        boards = [r for r in self.runners.values() if isinstance(r, watch_board.BoardRunner)]
+        if len(boards) < 2:
+            return
+        lock, places, starts, clicked, waits, places_lock = Lock(), {}, {}, {}, {}, Lock()
+        for board in boards:
+            board.take_lock = lock
+            board.places, board.starts, board.clicked, board.waits, board.places_lock = places, starts, clicked, waits, places_lock
+            board.peers = [weakref.proxy(b) for b in boards if b is not board]
+
+    def set_speed(self, speed):
+        for runner in self.runners.values():
+            runner.set_speed(speed)
 
     def event(self, index, kind, value):
         if kind == 'state':

@@ -4,11 +4,18 @@ from unittest.mock import Mock, patch
 
 from PIL import Image
 
+import screen_copy
 from runtime_capture import RuntimeCapture
 from desktop_capture import CaptureBuffer
 
 
 class RuntimeCaptureTests(TestCase):
+    def setUp(self):
+        # Without the graphics card's own copy (test_screen_copy): the plain one.
+        off = patch.object(screen_copy.SCREENS, 'read', side_effect=OSError)
+        off.start()
+        self.addCleanup(off.stop)
+
     def test_cpu_buffer_reuses_only_identical_pixels_at_same_position(self):
         buffer = CaptureBuffer()
         buffer.size = (2,2)

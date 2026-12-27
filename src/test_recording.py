@@ -17,8 +17,8 @@ class RecordingKeyboardTests(unittest.TestCase):
         target = {'pid': 202, 'title': 'Keyboard test'}
         known = SimpleNamespace(char='a', vk=65)
         with (
-            patch('recording.keyboard.Listener'),
-            patch('recording.mouse.Listener'),
+            patch('recording.KeyboardListener'),
+            patch('recording.MouseListener'),
             patch('recording.user.GetForegroundWindow'),
             patch('recording.window_info', return_value=target),
             patch('recording.korean_mode', return_value=None),
@@ -39,8 +39,8 @@ class RecordingKeyboardTests(unittest.TestCase):
         target = {'pid': 202, 'title': 'Keyboard test'}
         key = SimpleNamespace(char='g', vk=71)
         with (
-            patch('recording.keyboard.Listener'),
-            patch('recording.mouse.Listener'),
+            patch('recording.KeyboardListener'),
+            patch('recording.MouseListener'),
             patch('recording.user.GetForegroundWindow'),
             patch('recording.window_info', return_value=target),
             patch('recording.korean_mode', return_value=True),
@@ -62,8 +62,8 @@ class RecordingKeyboardTests(unittest.TestCase):
         for foreground in (desktop, None):
             with (
                 self.subTest(foreground=foreground),
-                patch('recording.keyboard.Listener'),
-                patch('recording.mouse.Listener'),
+                patch('recording.KeyboardListener'),
+                patch('recording.MouseListener'),
                 patch('recording.user.GetForegroundWindow'),
                 patch('recording.window_info', return_value=foreground),
                 patch('recording.korean_mode', return_value=True),
@@ -83,8 +83,8 @@ class RecordingKeyboardTests(unittest.TestCase):
 
     def test_desktop_records_chords_mixed_actions_and_mouse_paths(self):
         with (
-            patch('recording.keyboard.Listener'),
-            patch('recording.mouse.Listener'),
+            patch('recording.KeyboardListener'),
+            patch('recording.MouseListener'),
             patch('recording.user.GetForegroundWindow'),
             patch('recording.window_info', return_value=None),
             patch('recording.pointer_window', return_value=None),

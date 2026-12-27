@@ -11,6 +11,7 @@ from ctypes import wintypes
 from pathlib import Path
 
 ERROR_ALREADY_EXISTS = 183
+ERROR_ACCESS_DENIED = 5        # it is there, started as administrator
 NAME = 'Local\\ImageMacro.SingleInstance'
 _handle = None
 
@@ -31,9 +32,10 @@ def acquire(name=NAME):
     """True when this is the only running copy (keep the process alive to hold it)."""
     global _handle
     handle = kernel32.CreateMutexW(None, False, name)
-    already = ctypes.get_last_error() == ERROR_ALREADY_EXISTS
+    error = ctypes.get_last_error()
+    already = error == ERROR_ALREADY_EXISTS
     if not handle:
-        return True  # cannot tell: never block starting
+        return error != ERROR_ACCESS_DENIED  # cannot tell: never block starting
     if already:
         kernel32.CloseHandle(handle)
         return False

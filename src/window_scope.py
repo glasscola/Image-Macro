@@ -16,7 +16,7 @@ PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
 EnumProc = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
 
 
-def _rect(hwnd):
+def rect_of(hwnd):
     rect = wintypes.RECT()
     if dwmapi.DwmGetWindowAttribute(hwnd, DWMWA_EXTENDED_FRAME_BOUNDS,
                                     ctypes.byref(rect), ctypes.sizeof(rect)) != 0:
@@ -64,7 +64,7 @@ def _windows():
 
     def visit(hwnd, _):
         if user32.IsWindowVisible(hwnd) and not user32.IsIconic(hwnd) and not _cloaked(hwnd):
-            rect = _rect(hwnd)
+            rect = rect_of(hwnd)
             if rect:
                 found.append((hwnd, rect))
         return True
@@ -86,6 +86,16 @@ def handle_at(x, y):
             spec = describe(hwnd)
             if spec['exe'] or spec['cls']:
                 return hwnd
+    return None
+
+
+def front_rect():
+    """Where the front-most window of another program is, or None."""
+    own = os.getpid()
+    for hwnd, rect in _windows():
+        if _pid(hwnd) != own and _text(hwnd, user32.GetWindowTextW) \
+                and _text(hwnd, user32.GetClassNameW, 256) not in ('Progman', 'WorkerW', 'Shell_TrayWnd'):
+            return rect
     return None
 
 

@@ -274,16 +274,22 @@ def exact_anchors(frame,model,check,budget=1,*,maximum=80, candidate_limit=800):
     if rows<=0 or cols<=0:
         return [],False
     anchors=model.anchor_colors
-    grid=None
+    grid,left,top=None,0,0          # grid: the places still possible, from (left, top) on
     for y,x,low,high in anchors:
         check()
-        allowed=cv2.inRange(pixels[y:y+rows,x:x+cols],low,high)
-        grid=allowed if grid is None else cv2.bitwise_and(grid,allowed)
+        if grid is None:
+            grid=cv2.inRange(pixels[y:y+rows,x:x+cols],low,high)
+        else:
+            gh,gw=grid.shape
+            grid=cv2.bitwise_and(grid,cv2.inRange(pixels[top+y:top+y+gh,left+x:left+x+gw],low,high))
         remaining=cv2.countNonZero(grid)
         if not remaining:
             return [],False
         if remaining<=min(8,candidate_limit*budget):
             break
+        a,b,gw,gh=cv2.boundingRect(grid)
+        grid=grid[b:b+gh,a:a+gw]
+        left,top=left+a,top+b
     expected=cv2.countNonZero(grid)
     if expected>candidate_limit*budget:
         return [],True
@@ -291,10 +297,30 @@ def exact_anchors(frame,model,check,budget=1,*,maximum=80, candidate_limit=800):
     matches=[]
     for x,y in positions.reshape(-1,2):
         check()
+        x,y=int(x)+left,int(y)+top
         patch=pixels[y:y+h,x:x+w]
         if cv2.norm(patch,model.pixels,cv2.NORM_INF)<=5:
             matches.append((1.,int(x),int(y),w,h))
     return matches,False
+
+
+def button_candidates(pixels, model, check):
+    """12-24: places where the middle half of the picture is the registered one
+    to the pixel and the rest is too, but for another page around the button
+    (recognition_text.button_place). First of all stages, as the exact match."""
+    from recognition_text import button_place
+    w, h = model.width, model.height
+    if min(w, h) < 24 or model.mask is not None or model.alpha is not None:
+        return []
+    left, top = w // 4, h // 4
+    middle = getattr(model, '_middle', None)
+    if middle is None:
+        from PIL import Image
+        from recognition_features import Model
+        middle = model._middle = Model(Image.fromarray(np.ascontiguousarray(model.pixels[top:h - top, left:w - left])))
+    hits, _ = exact_anchors(pixels, middle, check, maximum=8000, candidate_limit=24)
+    places = (button_place(pixels, model, (x - left, y - top, w, h)) for _, x, y, _, _ in hits)
+    return [(1., int(x), int(y), w, h) for x, y in dict.fromkeys(p for p in places if p)]
 
 
 def small_anchor_candidates(pixels, model, scales, check, budget):

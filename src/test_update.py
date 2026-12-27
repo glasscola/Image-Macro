@@ -21,6 +21,6 @@ class UpdateTests(CoreTests):
     def test_legacy_defaults(self):
         s=step('delay');del s['image_mode'];del s['button'];self.p['steps']=[s];validate(self.p);self.assertEqual(s['button'],'left')
     def test_unified_roundtrip(self):
-        s=step('image');s['image']='target';s['otherwise']=[step('loop')];self.p['steps']=[s];self.assertEqual(validate(copy.deepcopy(self.p)),self.p)
+        s=step('image');s['image']='target';loop=step('loop');loop['children']=[step('key')];s['otherwise']=[loop];self.p['steps']=[s];self.assertEqual(validate(copy.deepcopy(self.p)),self.p)
 
 if __name__=='__main__':unittest.main(verbosity=2)

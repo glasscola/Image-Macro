@@ -11,7 +11,7 @@ class CaptureCheckTests(unittest.TestCase):
         target = button('설정', (40, 167, 69))
         frame = screen((target, (500, 300)), (button('취소', (40, 167, 69)), (100, 100)))
         result = check_capture(frame, (0, 0), self.regions, (500, 300, *target.size), target)
-        self.assertEqual(result, dict(plain=False, elsewhere=False, in_window=None))
+        self.assertEqual(result, dict(plain=False, elsewhere=False, in_window=None, itself=True))
         self.assertIn('한 곳', advice(result))
 
     def test_repeated_button_is_reported(self):

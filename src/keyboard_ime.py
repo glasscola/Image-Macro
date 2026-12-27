@@ -66,6 +66,16 @@ def korean_mode():
     return None if conversion is None else bool(conversion & IME_CMODE_NATIVE)
 
 
+def letters_become_korean():
+    """A letter key in the front field would give Hangul. A Korean field that
+    does not answer (busy) counts too: the letter then goes as it is (T118)."""
+    window = _ime_window()
+    if not window:
+        return False
+    conversion = _control(window, IMC_GETCONVERSIONMODE)
+    return conversion is None or bool(conversion & IME_CMODE_NATIVE)
+
+
 def restore_korean_mode(native):
     window = _ime_window()
     conversion = _control(window, IMC_GETCONVERSIONMODE) if window else None

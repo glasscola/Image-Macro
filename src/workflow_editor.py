@@ -42,11 +42,14 @@ class WorkflowEditor:
         for text, kind in [('화면 위치 클릭', 'point'), ('마우스 이동', 'point_move'),
                            ('끌어 놓기', 'drag'), ('휠 굴리기', 'scroll')]:
             add(text, lambda k=kind: self.pick_motion(k, at=at))
+        add('마우스 직접 입력', lambda: self.mouse_dialog(at=at))
         add('키·단축키 누르기', lambda: self.key_dialog(at=at))
+        if stages:
+            add('이미지 조합 조건', lambda: self.combo_dialog(at=at))
         add('글자 입력', lambda: self.text_dialog(at=at))
         add('잠시 기다리기', lambda: self.add_delay(at))
-        add('값 바꾸기', lambda: self.value_dialog('value_set', at=at))
-        add('값 조건', lambda: self.value_dialog('value_if', at=at))
+        add('횟수 세기', lambda: self.value_dialog('value_set', at=at))
+        add('횟수 조건', lambda: self.value_dialog('value_if', at=at))
         wrap_controls(inputs,controls)
         if host is not self.next_stage:
             self.after_idle(lambda: self.reveal_widget(panel) if panel.winfo_exists() else None)
@@ -93,8 +96,8 @@ class WorkflowEditor:
         tk.Label(body, text='숫자').grid(row=2, column=0, sticky='w')
         amount = tk.StringVar(value=str(s['amount']))
         tk.Entry(body, textvariable=amount, width=10).grid(row=2, column=1, sticky='w', padx=8, pady=3)
-        hint = ('같은 이름의 값은 실행마다 0에서 시작합니다. 더하기에 음수를 쓰면 뺍니다.' if kind == 'value_set'
-                else '조건이 맞으면 안쪽 단계를, 아니면 "아닐 때" 단계를 실행합니다.')
+        hint = ('같은 이름의 값은 실행마다 0에서 시작해요. 더하기에 음수를 쓰면 빼요.' if kind == 'value_set'
+                else '조건이 맞으면 안쪽 단계를, 아니면 "아닐 때" 단계를 실행해요.')
         tk.Label(body, text=hint, fg='#566981', wraplength=330, justify='left').grid(
             row=3, column=0, columnspan=2, sticky='w', pady=(6, 0))
         note = tk.Label(body, text='', fg='#a92743')

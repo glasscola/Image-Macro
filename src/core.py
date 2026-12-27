@@ -1,24 +1,54 @@
 """Image Macro: portable project model, image matching and cancellable runner."""
-import base64, copy, io, json, math, threading, time, uuid
+import base64, copy, io, json, math, os, threading, time, uuid
 from pathlib import Path
 import numpy as np
 from PIL import Image
-from imacro_flow import Workflow, Jump, validate_flow
-from automation_errors import CaptureError, PointerMoved, TargetUnavailable, WindowMissing
+from imacro_flow import Workflow, Jump, FailGoto, validate_flow, linked_rows
+from automation_errors import (CaptureError, PointerMoved, TargetUnavailable, WindowMissing, OutOfScope,
+                               Halt, InputTargetChanged, Flow, ImageLeft, LeftBeforeInput, LeftAtClick, SafetyStop,
+                               InputBlocked)
+# v68 (T10): a step failure of these kinds that ends the step stays a safety
+# stop (SafetyStop) instead of a plain error, so a watch board whose rows
+# skip their run on failure still stops everything for it.
+SAFETY_ERRORS = (PointerMoved, InputTargetChanged, TargetUnavailable, InputBlocked, CaptureError, MemoryError)
 from error_report import public_message, report
 from macro_tabs import tab_count, tab_steps, validate_tabs
 from contextlib import ExitStack, nullcontext
 from desktop import MOUSE_BUTTON_LABELS
+import diagnostics, front_window, key_node
+from win_input import NOTCH_GAP, notches
+from input_gate import LaneBundle, WindowGates
+from words import after
 
 KINDS = {'image':'이미지 작업','text':'글자 입력','scroll':'스크롤','hold':'키 누르고 있기','wait':'이미지 기다리기', 'find':'이미지 찾기', 'click':'찾은 위치 클릭',
  'point':'좌표 클릭', 'drag':'드래그', 'key':'키 입력', 'delay':'시간 대기',
  'loop':'반복 그룹', 'condition':'이미지 조건', 'break':'이 반복 탈출',
  'continue':'다음 반복', 'stop':'전체 정지', 'record':'녹화 동작',
- 'value_set':'값 바꾸기', 'value_if':'값 조건'}
+ 'value_set':'값 바꾸기', 'value_if':'값 조건', 'combo':'이미지 조합 조건',
+ 'area':'영역 변화 조건', 'snap':'화면 저장'}
 
 VALUE_OPS = {'set':'정하기','add':'더하기'}
 VALUE_TESTS = {'>=':'이상','<=':'이하','==':'같음','!=':'다름','>':'초과','<':'미만'}
 SCHEDULE_KINDS = ('daily','every','open')
+REARMS = ('disappear','interval')   # watch board: when a card may act again
+# P0-02: how a repeat group ends. 'count' (the old way, with an optional
+# 'watch' image that ends it when seen), 'forever' (until stopped), 'time'
+# (end_seconds), 'appear' / 'disappear' (the watch image), 'combo' (end_group:
+# conditions judged like an image combination). watch_timing: 'before' each
+# round, 'after' each round or 'during' (between any two steps).
+LOOP_ENDS = ('count','forever','time','appear','disappear','combo')
+LOOP_TIMINGS = ('before','during','after')
+# P1-03: one speed for the user's own waits (before, delay, retry wait, click
+# interval, drag time, recorded paths). Never for searches, holds, timeouts.
+SPEEDS = (.5,.75,1.,1.25,1.5)
+# P1-07: what a failed step does; a 'goto' chain stops after JUMP_CAP jumps.
+FAILURES = ('stop','skip','retry','goto','pause'); JUMP_CAP = 100
+# v68 (P0): a watch board card that fails: the whole board stops (missing:
+# boards made before), or only this run of its row (new boards).
+CARD_FAILURES = ('stop','skip_run')
+# T09 S4/F5: jumps are at least JUMP_GAP s apart, and only a chain counts:
+# the count starts again after JUMP_WINDOW s without a jump.
+JUMP_GAP, JUMP_WINDOW = .2, 60.
 
 def value_holds(value, test, amount):
     return {'>=':value>=amount,'<=':value<=amount,'==':value==amount,
@@ -30,6 +60,8 @@ def validate_schedules(p):
     for item in items:
         if not isinstance(item,dict) or item.get('kind') not in SCHEDULE_KINDS: raise ValueError('예약 설정 오류')
         if type(item.get('enabled',True)) is not bool: raise ValueError('예약 설정 오류')
+        work=item.get('work')          # 12-24: the id of the work it runs (none: all of them)
+        if work is not None and not (isinstance(work,str) and 0<len(work)<=64): raise ValueError('예약 설정 오류')
         if item['kind']=='daily':
             at=item.get('time')
             if not isinstance(at,str) or len(at)!=5 or at[2]!=':' or not (at[:2]+at[3:]).isdigit() \
@@ -40,6 +72,29 @@ def validate_schedules(p):
             if type(minutes) is not int or not 1<=minutes<=1440: raise ValueError('예약 간격 오류')
 
 HEAVY_EVERY=2.0
+# v69 (overload): precise searches running beside the steps of all waiting
+# nodes together. Each node had its own thread for it, so 8 nodes waiting for
+# images ran 8 at once on top of the board's 6 search threads.
+PRECISE_AT_ONCE=max(2,min(3,(os.cpu_count() or 4)//4))
+PRECISE=threading.BoundedSemaphore(PRECISE_AT_ONCE)
+PRECISE_STALE=.25       # s waited for that; older screens are read again
+# v69: a one-look step whose picture could not be told apart at that moment
+# looks again on new screens this long before it fails (N04: another node was
+# still at that place, or two like pictures were shown for a moment; the
+# whole board stopped at the first look).
+UNDECIDED_LOOK,UNDECIDED_EVERY=2.,.12
+# The one search that proves a picture absent before a step decides it is not
+# there (time limit reached, or a one-look check that stayed undecided). On a
+# busy desktop budget 8 left candidates unchecked (held, the "if not found"
+# branch never ran); 256 checks them all in about the same time (12-22:
+# 1.2 s against 1.4-1.8 s on a full desktop). More candidates checked: a
+# stricter proof, never a weaker one.
+PROOF_BUDGET=256
+# After its own input a run waits this long before it decides on the screen (a
+# condition, a group, a loop's end): the window has not redrawn yet, and what
+# the input brings or removes would be read as absent or present (12-23: N08
+# pressed F7 on the laptop, a loop 'until it appears' went round 5 times).
+INPUT_SETTLE=.3
 # Saver: a waiting step whose screen has not changed (outside spots that
 # always change, see stillness.py) for SAVER_AFTER seconds checks every
 # SAVER_INTERVAL and runs the background search at most every SAVER_RECOVERY.
@@ -47,12 +102,19 @@ SAVER=True
 SAVER_AFTER=3.0
 SAVER_INTERVAL=.12
 SAVER_RECOVERY=1.0
+LARGE_RECOVERY=1.5      # s between precise searches for a large picture (recognition_large)
+RECOVERY_REST=4.         # s at most: after one it rests as long as it took, so the quick looks have the cores
 SAVER_HEAVY=8.0
 SAVER_FULL=2.0     # while saving, a full search still runs at least this often
 STILL_EVERY=.25
 DIRTY_TILES=True
 DIRTY_BYTES=60*1024*1024
+DIRTY_SCREENS=2      # newest screens a change record keeps per area: older ones never narrowed a search (12-23)
 UI_TARGETS=True
+# F01: scale_memory key of the last non-1 size any image was found at on this
+# screen, tried first by images without a size of their own for this long.
+SCREEN_SCALE='*screen*'
+SCREEN_SCALE_AGE=120.
 
 def step(kind):
     return dict(id=uuid.uuid4().hex, kind=kind, name=KINDS[kind], enabled=True,
@@ -82,21 +144,82 @@ def image_size(data):
         with Image.open(io.BytesIO(base64.b64decode(data,validate=True))) as im:
             return im.size
     except Exception as error:
-        raise ValueError('이미지를 읽을 수 없습니다.') from error
+        raise ValueError('이미지를 읽을 수 없어요.') from error
 
 def decode_image(data):
     return Image.open(io.BytesIO(base64.b64decode(data,validate=True))).convert('RGB')
+
+IMAGE_KINDS=('auto','button','icon','image','text','photo','plain')   # every answer of image_kind.kind_of is one of these
+# F5: how the user wants a target recognised, chosen in the capture window.
+# 'text' (글자만) also checks that the found place reads expected_text.
+CAPTURE_MODES={'auto':'자동','button':'버튼','text':'글자만','icon':'아이콘','photo':'사진·그림'}
+MAX_EXPECTED_TEXT=100
+OFFSET_RANGE=(-4.,5.)
+MASK_SOURCES=('auto','manual','alpha')
+MASK_FLOOR=.15
+
+def encode_mask(mask):
+    """Mask (255 = compare, 0 = ignore) stored next to the untouched original."""
+    buf=io.BytesIO(); mask.convert('L').save(buf,format='PNG')
+    return base64.b64encode(buf.getvalue()).decode('ascii')
+
+def decode_mask(data):
+    if not data:
+        return None
+    return Image.open(io.BytesIO(base64.b64decode(data,validate=True))).convert('L')
+
+def model_for(asset):
+    """Recognition model of a stored image with its mask and strict option."""
+    from recognition_features import Model
+    model=Model(decode_image(asset['data']),mask=decode_mask(asset.get('mask')),
+                strict=asset.get('strict',False),alpha=decode_mask(asset.get('alpha')))
+    # C01: the label text read once at registration (three OCR reads) is
+    # reused, so starting a run does not read every label again.
+    if isinstance(asset.get('text'),str):
+        model._stable_text=asset['text']
+    model.expected_text=expected_text(asset)
+    return model
+
+def expected_text(asset):
+    """F5: the phrase a 'text only' target must read where it is found
+    (normalized), or ''."""
+    if asset.get('mode')!='text':
+        return ''
+    from text_ocr import normalize
+    return normalize(asset.get('expected_text') or '')
+
+def describe_asset(asset):
+    """C01: the kind of a registered image ('text', 'photo', 'icon', 'button',
+    'plain') and its stable label text, stored with it at registration."""
+    try:
+        from recognition_features import Model
+        from recognition_text import stable_text
+        from image_kind import kind_of
+        model=Model(decode_image(asset['data']),mask=decode_mask(asset.get('mask')),
+                    strict=asset.get('strict',False))
+        text=stable_text(model)
+        asset.update(kind=kind_of(model,text=text),text=text)
+        if getattr(model,'_unanswered',False): asset.pop('text')        # the reader was busy: read when it is run, not stored as no text
+    except Exception:
+        asset.pop('kind',None);asset.pop('text',None)
+    return asset
 
 def project(): return dict(format='ImageMacro',version=1,images={},steps=[])
 
 def repeat_waits_for_image(step, continuous):
     return (step['kind'] in ('image','wait') and step['failure']=='stop'
-            and not step['otherwise'] and (continuous or step.get('repeat_while_visible',False)))
+            and not step['otherwise'] and not step.get('retry_count') and (continuous or step.get('repeat_while_visible',False)))
 
 def step_images(s):
     """Every image a step refers to: its target, watch image, other looks,
     landmark and saved surroundings."""
     found={s.get('image'),s.get('watch'),*s.get('alternates',[])}
+    if s.get('conditions'):
+        import combo
+        found.update(c.get('image') for c in combo.leaves(s['conditions']))
+    if s.get('end')=='combo':
+        import loop_end
+        found.update(loop_end.images(s))        # left out until 12-24: gone from a run of several works
     for key in ('anchor','context'):
         if isinstance(s.get(key),dict):
             found.add(s[key].get('image'))
@@ -109,7 +232,7 @@ def walk(steps):
         yield from walk(s['children']); yield from walk(s['otherwise'])
 
 def validate(p,ready=True,*,on_legacy_motion=None):
-    if p.get('format')!='ImageMacro' or p.get('version')!=1: raise ValueError('지원하지 않는 프로젝트 형식입니다.')
+    if p.get('format')!='ImageMacro' or p.get('version') not in (1,2): raise ValueError('Image Macro에서 열 수 없는 파일이에요.')
     validate_tabs(p)
     if type(p.get('keep_learned',False)) is not bool:
         raise ValueError('찾은 모양 저장 설정 오류')
@@ -118,19 +241,32 @@ def validate(p,ready=True,*,on_legacy_motion=None):
     count=p.get('workflow_repeats',1)
     if type(count) is not int or not 0<=count<=100000:
         raise ValueError('전체 반복 횟수 오류')
+    import run_scope
+    run_scope.validate(p.get('run_scope'))
+    speed=p.get('run_speed',1.)
+    if not isinstance(speed,(int,float)) or not math.isfinite(speed) or not .5<=speed<=1.5:
+        raise ValueError('전체 속도는 0.5~1.5배속이에요.')
+    presets=p.get('presets',[])     # P1-05
+    if not isinstance(presets,list) or len(presets)>20: raise ValueError('프리셋 오류')
+    for q in presets:
+        if (not isinstance(q,dict) or not isinstance(q.get('name'),str) or not 0<len(q['name'])<=30
+                or not isinstance(q.get('off',[]),list) or len(q.get('off',[]))>10000):
+            raise ValueError('프리셋 오류')
+        run_scope.validate(q.get('run_scope'))
     ids=set()
     converted=0
     def number(v,lo,hi):
         if not isinstance(v,(int,float)) or not math.isfinite(v) or not lo<=v<=hi: raise ValueError('숫자 설정 범위 오류')
     def visit(items,depth=0,loops=0):
         nonlocal converted
-        if depth>24: raise ValueError('중첩이 너무 깊습니다 (최대 24).')
+        if depth>24: raise ValueError('중첩이 너무 깊어요 (최대 24).')
         if not isinstance(items,list): raise ValueError('단계 목록 오류')
         for s in items:
             for key,value in step(s['kind']).items():s.setdefault(key,value)
             if s['kind'] not in KINDS or s['id'] in ids: raise ValueError('단계 종류 또는 ID 오류')
+            if depth and 'then' in s: raise ValueError('다른 줄로 잇기는 줄의 시작 단계에만 둘 수 있어요.')
             ids.add(s['id'])
-            if len(ids)>10000: raise ValueError('단계가 너무 많습니다.')
+            if len(ids)>10000: raise ValueError('단계가 너무 많아요.')
             if 'wait_forever' in s and type(s['wait_forever']) is not bool:
                 raise ValueError('기다림 설정 오류')
             if type(s.get('advance_on_next',False)) is not bool:
@@ -139,7 +275,7 @@ def validate(p,ready=True,*,on_legacy_motion=None):
             if type(repeat) is not bool or (repeat and s['kind']!='image'):
                 raise ValueError('이미지 반복 설정 오류')
             if ready and repeat and s['enabled'] and not any(child.get('enabled',True) for child in s['children']) and s.get('image_action')!='click':
-                raise ValueError('구간 반복을 켠 이미지에 실행할 행동을 추가하세요.')
+                raise ValueError('‘보이는 동안 반복’을 켠 이미지 안에 실행할 단계를 넣어 주세요.')
             # Legacy recordings already store a representative image in 'image'.
             moving=s.pop('moving',False)
             variants=s.pop('variants',[])
@@ -148,16 +284,48 @@ def validate(p,ready=True,*,on_legacy_motion=None):
             number(s.get('before',0),0,3600)
             number(s['threshold'],.01,1); number(s['timeout'],.1,3600)
             number(s['stable'],1,100); number(s['seconds'],0,3600); number(s['count'],1,100000)
-            if int(s['count'])!=s['count'] or int(s['stable'])!=s['stable']: raise ValueError('횟수는 정수입니다.')
+            if int(s['count'])!=s['count'] or int(s['stable'])!=s['stable']: raise ValueError('횟수는 정수예요.')
             if not s['scales'] or len(s['scales'])>25: raise ValueError('배율 설정 오류')
             for v in s['scales']: number(v,.2,4)
-            if s['failure'] not in ('stop','skip'): raise ValueError('실패 처리 오류')
-            if s['watch_timing'] not in ('during','after') or s['watch_apply'] not in ('action','group') or s['watch_action'] not in ('break','continue','stop'): raise ValueError('감시 설정 오류')
+            if s['failure'] not in FAILURES: raise ValueError('실패 처리 오류')
+            if type(s.get('fail_retries',1)) is not int or not 1<=s.get('fail_retries',1)<=10: raise ValueError('실패 때 다시 하기는 1~10회예요.')
+            if not isinstance(s.get('fail_target',''),str): raise ValueError('실패 때 갈 단계 오류')
+            if s['failure']=='goto' and s.get('fail_target')==s['id']: raise ValueError(s['name']+': 실패 때 자기 자신으로는 갈 수 없어요.')
+            if s['watch_timing'] not in LOOP_TIMINGS or s['watch_apply'] not in ('action','group') or s['watch_action'] not in ('break','continue','stop'): raise ValueError('감시 설정 오류')
+            if s['kind']=='area':
+                import scene_steps; scene_steps.validate_area(s)
+            if s['kind']=='snap':
+                import scene_steps; scene_steps.validate_snap(s,p['images'],ready and s['enabled'])
+            if 'keys_to' in s:                 # a node that begins by keyboard
+                reason=key_node.wrong(s) or (key_node.missing(s) if ready and s['enabled'] else '')
+                if reason: raise ValueError(reason)
+            if s['kind']=='loop':
+                end=s.get('end','count')
+                if end not in LOOP_ENDS: raise ValueError('반복 끝내기 설정 오류')
+                number(s.get('end_seconds',60.),.1,7*86400)
+                number(s.get('max_seconds',0.),0,7*86400)
+                if type(s.get('max_rounds',0)) is not int or not 0<=s.get('max_rounds',0)<=10**7:
+                    raise ValueError('최대 반복 횟수 오류')
+                if end in ('appear','disappear') and ready and s['enabled'] and s['watch'] not in p['images']:
+                    raise ValueError(s['name']+': 끝낼 때 볼 이미지를 고르세요.')
+                if end=='combo':
+                    import combo
+                    group=s.get('end_group') or {}
+                    if not isinstance(group,dict): raise ValueError('반복 끝내기 설정 오류')
+                    if group.get('conditions'):
+                        combo.validate_conditions(group['conditions'],p['images'],group.get('match','all'),
+                                                  group.get('min_count',1))
+                    elif ready and s['enabled']:       # (an unfinished work is still saved, 12-24)
+                        raise ValueError(s['name']+': 끝낼 조건을 정하세요.')
+                if ready and s['enabled'] and not any(c.get('enabled',True) for c in s['children']):
+                    raise ValueError(s['name']+': 반복 안에 실행할 단계가 없어요.')
             if s.get('roi') is not None:
                 if len(s['roi'])!=4: raise ValueError('영역 형식 오류')
                 x,y,w,h=s['roi']; number(w,2,30000); number(h,2,30000)
             if len(s['offset'])!=2: raise ValueError('클릭 위치 오류')
-            for v in s['offset']: number(v,0,1)
+            # F5: the click may lie outside the found image (a label found,
+            # the button around it clicked): -400 % to 500 % of its size.
+            for v in s['offset']: number(v,OFFSET_RANGE[0],OFFSET_RANGE[1])
             if s['image_mode'] not in ('wait','once') or s['image_action'] not in ('click','actions'):raise ValueError('이미지 동작 설정 오류')
             if not isinstance(s.get('color_match',True),bool): raise ValueError('색 일치 설정 오류')
             window=s.get('window')
@@ -204,15 +372,36 @@ def validate(p,ready=True,*,on_legacy_motion=None):
                     or s['test'] not in VALUE_TESTS or type(s['amount']) is not int or abs(s['amount'])>10**9):
                 raise ValueError('값 설정 오류')
             number(s['clicks'],1,100);number(s['interval'],0,60)
+            number(s.get('speed',1.),.1,10)
+            if type(s.get('priority',5)) is not int or not 1<=s.get('priority',5)<=9:
+                raise ValueError('우선순위는 1~9예요.')
+            if s.get('rearm','disappear') not in REARMS: raise ValueError('다시 하는 때 설정 오류')
+            number(s.get('rearm_seconds',5.),.1,3600)
             if ready and s['kind'] in ('image','wait','find','condition') and s['enabled'] and s['image'] not in p['images']: raise ValueError(s['name']+': 이미지를 선택하세요.')
             if ready and s['kind']=='click' and not s['source']: raise ValueError('클릭할 인식 단계를 연결하세요.')
+            if type(s.get('retry_count',0)) is not int or not 0<=s.get('retry_count',0)<=1000 or (s.get('retry_count') and s['kind']!='image'):
+                raise ValueError('다시 찾기는 0~1,000회예요.')
+            number(s.get('retry_wait',1.),0,3600)
             if s['watch'] and s['watch'] not in p['images']: raise ValueError('감시 이미지 누락')
-            if s['kind'] in ('break','continue') and not loops: raise ValueError('반복 밖에 탈출/다음 반복 단계가 있습니다.')
+            if s['kind']=='combo':
+                import combo
+                combo.validate_step(s,p['images'])
+                if type(s.get('confirm_reads',combo.CONFIRM)) is not int or not 1<=s.get('confirm_reads',combo.CONFIRM)<=10:
+                    raise ValueError('조합 확인 횟수 오류')
+            elif 'conditions' in s:
+                raise ValueError('조합 조건 설정 오류')
+            if s['kind'] in ('break','continue') and not loops: raise ValueError('반복 밖에 탈출/다음 반복 단계가 있어요.')
             visit(s['children'],depth+1,loops+(s['kind']=='loop')); visit(s['otherwise'],depth+1,loops)
     validate_schedules(p)
     all_steps = [stage for index in range(tab_count(p)) for stage in tab_steps(p,index)]
     for index in range(tab_count(p)):
         visit(tab_steps(p,index))
+        options=p if index==0 else p['tabs'][index-1]
+        if type(options.get('board',False)) is not bool: raise ValueError('노드 매크로 설정 오류')
+        if options.get('card_failure','stop') not in CARD_FAILURES: raise ValueError('줄 실패 설정 오류')
+        row_links(tab_steps(p,index))
+        if options.get('board') and any(s['kind'] not in ('image','combo') and not key_node.is_node(s) for s in tab_steps(p,index)):
+            raise ValueError('노드는 이미지, 이미지 조건, 키보드로 시작해야 해요.')
     sizes = {}
     for uid,asset in p['images'].items():
         asset.pop('motion_mask',None)
@@ -221,6 +410,21 @@ def validate(p,ready=True,*,on_legacy_motion=None):
         if min(size)<4 or max(size)>8000: raise ValueError('이미지 크기 오류')
         decode_image(asset['data'])
         sizes[uid] = size
+        if asset.get('mask') is not None:
+            if image_size(asset['mask'])!=size: raise ValueError('마스크 크기 오류')
+            kept=np.asarray(decode_mask(asset['mask']))>127
+            if kept.mean()<MASK_FLOOR: raise ValueError('남긴 부분이 너무 작아요 (15% 이상).')
+        if asset.get('alpha') is not None:
+            from image_files import MAX_ALPHA
+            if image_size(asset['alpha'])!=size or size[0]*size[1]>MAX_ALPHA: raise ValueError('투명도 크기 오류')
+            decode_mask(asset['alpha'])
+        if type(asset.get('strict',False)) is not bool: raise ValueError('‘크기와 색이 똑같을 때만’ 설정 오류')
+        if asset.get('kind','auto') not in IMAGE_KINDS: raise ValueError('이미지 종류 오류')
+        if asset.get('mask_source','manual') not in MASK_SOURCES: raise ValueError('마스크 설정 오류')
+        if asset.get('mode','auto') not in CAPTURE_MODES: raise ValueError('인식 방식 오류')
+        phrase=asset.get('expected_text','')
+        if not isinstance(phrase,str) or len(phrase)>MAX_EXPECTED_TEXT: raise ValueError('기대 문구 오류')
+        if asset.get('mode')=='text' and not phrase.strip(): raise ValueError(f"{asset.get('name','이미지')}: 글자만 모드의 기대 문구를 적으세요.")
     # v1/v2 assigned the template crop itself as a search region. Keep a backup
     # and repair only that exact legacy signature; explicit user scopes survive.
     for s in walk(all_steps):
@@ -233,34 +437,92 @@ def validate(p,ready=True,*,on_legacy_motion=None):
         on_legacy_motion(converted)
     return p
 
+def needs_v2(p):
+    """True when a step says something an older version would silently read
+    as something else (new condition forms, 'look again')."""
+    import combo
+    return any(s.get('retry_count') or (s['kind']=='combo' and combo.extended(s))
+               for index in range(tab_count(p)) for s in walk(tab_steps(p,index)))
+
+def file_version(path):
+    """The version written in a project file, or None."""
+    try:
+        return json.loads(Path(path).read_text(encoding='utf-8')).get('version')
+    except (OSError,ValueError,AttributeError):
+        return None
+
+def new_version_path(path):
+    """Where a project that now needs version 2 goes, so the version 1 file
+    it came from stays as it is."""
+    path=Path(path)
+    stem=path.name.removesuffix('.json').removesuffix('.imacro')
+    n=1
+    while True:
+        name=f'{stem} (새 조건{"" if n==1 else f" {n}"}).imacro.json'
+        if not path.with_name(name).exists():
+            return path.with_name(name)
+        n+=1
+
 def backups(path):
     """Earlier saved versions of a project, newest first."""
     path=Path(path)
     return [b for b in (path.with_name(f'{path.name}.bak{i}') for i in range(1,BACKUPS+1)) if b.is_file()]
 
-def save(p,path):
+def same_work(path,p):
+    """Only what is shown is different, if anything: saving again and again pushed the earlier versions out (12-27)."""
+    try:
+        old=json.loads(path.read_text(encoding='utf-8'))
+        return {k:v for k,v in old.items() if k!='editor_view'}==json.loads(json.dumps({k:v for k,v in p.items() if k!='editor_view'}))
+    except (OSError,ValueError,AttributeError):
+        return False
+
+def save(p,path,keep=True):
     """Write atomically and keep the previous BACKUPS versions as
-    <name>.bak1 (newest) ... <name>.bak3."""
-    validate(p,ready=False); path=Path(path); temp=path.with_suffix(path.suffix+'.tmp')
-    temp.write_text(json.dumps(p,ensure_ascii=False,indent=2),encoding='utf-8')
-    if path.is_file():
+    <name>.bak1 (newest) ... <name>.bak3. keep=False: a work that saves itself
+    again and again keeps the versions it has (saving.py)."""
+    p['version']=2 if needs_v2(p) else 1
+    validate(p,ready=False); path=Path(path)
+    text=json.dumps(p,ensure_ascii=False,indent=2)
+
+    present=path.with_name(f'{path.name}.bak.tmp')
+    def copy_present():
+        if not keep or not path.is_file() or same_work(path,p):
+            return
         try:
+            import shutil
+            durable.remove(present)
+            shutil.copyfile(path,present)   # not its 'read only': the copy left by a refused save blocked every later one (12-27)
+            when=path.stat()
+            os.utime(present,ns=(when.st_atime_ns,when.st_mtime_ns))
+        except OSError:                 # (half a copy on a full disk is none)
+            durable.remove(present)
+    def turn_backups():
+        try:
+            if not present.is_file():
+                return
             for i in range(BACKUPS,1,-1):
                 older=path.with_name(f'{path.name}.bak{i-1}')
                 if older.is_file():
-                    older.replace(path.with_name(f'{path.name}.bak{i}'))
-            import shutil
-            shutil.copy2(path,path.with_name(f'{path.name}.bak1'))
+                    durable.over(older,path.with_name(f'{path.name}.bak{i}'))
+            durable.over(present,path.with_name(f'{path.name}.bak1'))
         except OSError:
-            pass  # a backup that cannot be written never blocks saving
-    temp.replace(path)
+            durable.remove(present)  # a backup that cannot be written never blocks saving
+    import durable
+    # The backups turn only when the new data has the file's name: a save that
+    # cannot write or swap loses none (T72, T73; T132: a file held by another program).
+    try: durable.write_text(path,text,before_swap=copy_present,after_swap=turn_backups)
+    except BaseException:
+        durable.remove(present)
+        raise
 
 def load(path,*,on_legacy_motion=None):
     path=Path(path)
     if path.stat().st_size>MAX_PROJECT_BYTES:
-        raise ValueError('프로젝트 파일이 너무 큽니다.')
-    p=validate(json.loads(path.read_text(encoding='utf-8')),ready=False,
-               on_legacy_motion=on_legacy_motion)
+        raise ValueError('작업 파일이 너무 커요.')
+    p=json.loads(path.read_text(encoding='utf-8'))
+    p=validate(p,ready=False,on_legacy_motion=on_legacy_motion)
+    if p['version']==1 and needs_v2(p):
+        raise ValueError('이 파일의 조건을 읽을 수 없어요. 만든 버전으로 다시 저장하세요.')
     for index in range(tab_count(p)):
         for s in walk(tab_steps(p,index)):
             if s['kind']=='image' and s['image_mode']=='wait' and s['timeout']==10:
@@ -282,51 +544,140 @@ def expand_image_clicks(project):
 from recognition import match, search_regions, Model, recheck, _full_box
 
 
+def first_input_of(steps,on_break=False):
+    """12-22: what the first input of these steps is (see Runner.first_after):
+    True a positioned input, False a key / text / scroll / hold or an unknown
+    flow, None no input at all. on_break: what a 'break' of the loop these
+    steps are in leads to (12-23: the first input after that loop, known to
+    the runner; False when not known)."""
+    for s in steps:
+        if not s['enabled']: continue
+        k=s['kind']
+        if k in ('click','point','drag'): return True
+        if k=='image':
+            if s['image_action']=='click': return True
+            got={first_input_of(s['children'],on_break),first_input_of(s['otherwise'],on_break)}
+        elif k=='record':
+            # T92 P1-3: moves first, then a press at a place: positioned. A
+            # key or scroll before any press goes wherever the focus is.
+            for e in s.get('events') or ():
+                if e.get('type')=='move': continue
+                return e.get('type')=='mouse' and bool(e.get('down')) and 'x' in e and 'y' in e and not e.get('anchor')
+            return False
+        elif k=='break': return on_break
+        elif k in ('key','hold','text','scroll','continue','stop'): return False
+        elif k in ('condition','combo','area','value_if'):
+            got={first_input_of(s['children'],on_break),first_input_of(s['otherwise'],on_break)}
+        elif k=='loop':
+            got={first_input_of(s['children'])}     # a break in there is that loop's own
+        else:
+            continue        # delay, wait, find, value_set, snap: no input
+        if False in got: return False
+        if got=={True}: return True
+        if got!={None}: return False
+    return None
+
 def scoped(s):
     return (s['roi'] is not None or bool(s.get('window_scope') and s.get('window'))
             or bool(s.get('monitor')))
 
 
+ROW_DEPTH=8      # rows followed one after another in one path (v68)
+SIZE_DRIFT,SIZE_PROOF=.12,.97   # v68 look-alikes: see SearchMixin.same_size
+SEARCHES=dict(now=0,most=0,lock=threading.Lock())   # v68: image searches at once (measured, see probe)
+
+def row_links(steps):
+    """v68: 'then' joins the end of a row to the start of another row of the
+    same tab. {row id: next row id}; ValueError for a missing row, a line to
+    itself or a circle."""
+    tops={s['id'] for s in steps}
+    keys={s['id'] for s in steps if key_node.is_node(s)}
+    links={}
+    for s in steps:
+        if 'then' not in s: continue
+        if s['id'] in keys or s['then'] in keys: raise ValueError('키보드 노드는 다른 노드와 이을 수 없어요.')
+        if not isinstance(s['then'],str) or s['then'] not in tops: raise ValueError(s.get('name','')+': 이어지는 줄이 없어요.')
+        if s['then']==s['id']: raise ValueError(s.get('name','')+': 자기 줄로는 이을 수 없어요.')
+        links[s['id']]=s['then']
+    for start in links:
+        seen,at={start},links[start]
+        while at in links:
+            if at in seen: raise ValueError('줄 연결이 원을 이뤄요 (끝없이 반복됨).')
+            seen.add(at); at=links[at]
+        if len(seen)>ROW_DEPTH: raise ValueError(f'줄 연결은 {ROW_DEPTH}줄까지 이어 갈 수 있어요.')
+    return links
+
 def public_failure(status):
     """What the release build tells the user. Internal recognition reasons
     (color, glyph, candidate counts, similarity) stay out of the interface."""
     if status=='capture_error':
-        return '화면을 읽을 수 없습니다'
-    return '이미지를 찾지 못했습니다'
+        return '화면을 읽을 수 없어요'
+    if status=='ambiguous':
+        return AMBIGUOUS_TEXT
+    return '이미지를 찾지 못했어요'
 
-class Halt(Exception): pass
-class InputTargetChanged(Exception): pass
-class Flow(Exception):
-    def __init__(self,action,owner=None): self.action=action; self.owner=owner
+# v68 (P0): the same picture in several places and nothing to tell them apart.
+AMBIGUOUS_TEXT='대상이 여러 개예요. 찾을 범위를 지정하세요'
+# v69 (fix 2): a condition that could not tell; neither its steps nor 'otherwise' run.
+UNDECIDED_TEXT='닮은 그림이 있어 조건을 확인하지 못했어요. 찾을 범위를 지정하세요'
+# Results that do not prove a picture absent: the best candidate was refused
+# as a look-alike, or the search did not finish on that screen.
+UNPROVEN_CODES={'rival','moved','stale_frame','budget','quick_done','heavy_pending','text_unread','other_word',
+                'pending','capture','flat_screen','too_big','too_small'}
 
-class ImageLeft(Exception):
-    def __init__(self, image_id):
-        self.image_id=image_id
+# Halt, InputTargetChanged, Flow, ImageLeft and LeftBeforeInput live in
+# automation_errors (imported at the top) so that desktop, combo_watch and the
+# rest can raise them without importing the engine (T83: that import made 12
+# modules one import cycle). core.Halt is the same class as before.
+
+from core_search import SearchMixin
+from core_input import InputMixin
+from core_wait import WaitMixin
 
 
-class Runner(Workflow):
+class Runner(SearchMixin,InputMixin,WaitMixin,Workflow):
     capture_error = CaptureError
+    manual = False         # v69: this node has its own mouse (node_mouse), the user keeps the real one
+    lane = None            # v69: the gate of the window it works in (input_gate.WindowGates)
+    lane_depth = 0
+    mouse_tag = ''         # v69: before the row number on its mouse, with several tabs
+    may_yield = False      # 12-22: only a watch board's card gives way while it waits
     def __init__(self,p,emit,capture=None,output=None,*,editor_at=None,
-                 shared_capture=None,input_gate=None,validated=False):
+                 shared_capture=None,input_gate=None,validated=False,manual=False):
         self.p=copy.deepcopy(p if validated else validate(p)); self.emit=emit
         from desktop import capture_runtime
         self.native_capture=capture is None
         self.capture_source=capture or capture_runtime
-        self.runtime_capture=None
+        self.runtime_capture=self.screen_reader=None
         self.shared_capture=shared_capture
         self.input_gate=input_gate
         self.visible_repeat_depth=0
+        self.proof_first=set()       # steps whose one look needed PROOF_BUDGET (poll_image)
+        self.manual=bool(manual) and output is None
         self.output=output; self.cancel=threading.Event(); self.paused=threading.Event()
         self.editor_at=editor_at
         self.results={}; self.watches=[]; self.last_watch=0; self.held_keys=set(); self.paused_time=0
+        self.image_sizes={}      # v68: (image, monitor) -> size found for sure (shared by a board's cards)
+        self.pause_lock=threading.Lock(); self.pause_began=None; self.pause_waiters=0   # one pause clock for every thread (F7)
+        self.fail_tries={}; self.fail_jumps=0; self.fail_jump_at=float('-inf'); self.step_sent=False; self.sent_inputs=0
         self.probe_cache=threading.local()
         self.recovery_thread=None
+        self.recovery_rest=0.
+        # One long-lived worker for the background precise search, so its
+        # per-thread caches (results, changed tiles) survive between passes.
+        self.recovery_pool=None
+        # Incremented after every input sent: results from before it are stale.
+        self.epoch=0
+        # (epoch, paused time, card, check, other tabs' inputs) until a card's first input
+        self.first_input=None
+        self.learn_lock=threading.Lock()
+        self.learn_serial=0
         self.heavy_at={}
         self.still_since={}
-        self.learned_images={}
         self.learned={}
+        self.scale_memory={}   # F01: image name -> size it was last found at
         self.pressed=[]
-        self.values={}
+        self.values={}; self.values_lock=threading.Lock()
         self.layout=None
         self.ui_finder=None
         self.scope_override=set()
@@ -335,1117 +686,261 @@ class Runner(Workflow):
         self.last_frame=None
         self.route_frame = None
         self.continuous=self.p.get('workflow_repeats',1)==0
-        self.templates={k:Model(decode_image(v['data'])) for k,v in p['images'].items()}
+        self.speed=float(self.p.get('run_speed',1.))   # P1-03
+        self.templates={k:model_for(v) for k,v in p['images'].items()}
         self.init_flow()
-        if self.native_capture and not self.output:
-            from desktop import Input
-            self.input=Input()
-        self.has_legacy_live_watch=any(s['kind']=='loop' and s['watch'] and s['watch_timing']=='during'
+        if (self.native_capture or self.manual) and self.output is None:
+            self.input=self.new_input('1')
+        self.has_legacy_live_watch=any(s['kind']=='loop' and s['watch'] and s['watch_timing']=='during' and s.get('end','count') in ('count','appear')
                                        for s in walk(self.p['steps']))
 
-    def capture(self,roi):
-        try:
-            return self.capture_source(roi)
-        except Exception as error:
-            raise CaptureError(str(error)) from error
+    def new_input(self,label):
+        """The real mouse and keyboard, or this node's own mouse (수동)."""
+        if self.manual:
+            from node_mouse import NodeMouse
+            emit=self.emit
+            return NodeMouse(self.mouse_tag+label,lambda at:emit('mouse',at))
+        from desktop import Input
+        return Input()
 
-    def probe(self,s,image=None,*,shared_frame=None,diagnostic=True,budget=1,quick=False,
-              checkpoint=None,runtime_capture=None,heavy=True):
-        """Search for the step's image; with alternates (other looks of the same
-        target) and an anchor (a landmark the target sits next to)."""
-        options=dict(diagnostic=diagnostic,budget=budget,quick=quick,checkpoint=checkpoint,
-                     runtime_capture=runtime_capture,heavy=heavy)
-        if image is None and s.get('uia') and s.get('window'):
-            r=self.probe_control(s,diagnostic)
-            if r is not None:
-                return r
-        if image is None and s.get('anchor'):
-            return self.probe_near_anchor(s,shared_frame,options)
-        r=self.probe_one(s,image,shared_frame=shared_frame,**options)
-        if image is None and r.get('status')=='ambiguous' and s.get('context'):
-            # Look-alikes: the surroundings saved at registration pick one.
-            near=self.probe_near_anchor(dict(s,anchor=s['context']),shared_frame,options)
-            if near['found']:
-                return near
-            return r
-        if image is None and not r['found'] and r.get('status')!='ambiguous':
-            other=self.probe_other_monitors(s,options)
-            if other is not None:
-                return other
-        if image is not None or r['found'] or r.get('status')=='ambiguous' or not s.get('alternates'):
-            return r
-        frame,used,_=self.probe_cache.frame
-        for other in s['alternates']:
-            if other not in self.templates:
-                continue
-            alt=self.probe_one(s,other,exact_frame=(frame,used),**options)
-            if alt['found'] or alt.get('status')=='ambiguous':
-                return dict(alt,image=other)
-        return r
-
-    def probe_control(self,s,diagnostic=True):
-        """The target found through the program's own description of its
-        controls (see ui_target), or None to use the image search."""
-        if not UI_TARGETS or not self.native_capture:
-            return None
-        from ui_target import Finder
-        from window_scope import window_handle
-        from search_scope import contains
-        try:
-            hwnd=window_handle(s['window'])
-            if not hwnd:
-                return None
-            if self.ui_finder is None:
-                self.ui_finder=Finder()
-            box=self.ui_finder.find(s['id'],s['uia'],hwnd)
-            if box is None:
-                return None
-            from desktop import bounds
-            dx,dy,dw,dh=bounds()
-            x,y,w,h=box
-            if x<dx or y<dy or x+w>dx+dw or y+h>dy+dh or not contains(self.area(s),box):
-                return None
-            template=self.templates[s['image']]
-            if s.get('color_match',True):
-                from recognition import color_mismatch
-                pixels=np.asarray(self.capture(box))
-                if pixels.shape[:2]!=(h,w) or color_mismatch(pixels,template,(0,0,w,h)):
-                    return None
-        except (CaptureError,WindowMissing):
-            return None
-        px=x+min(w-1,round(w*s['offset'][0])); py=y+min(h-1,round(h*s['offset'][1]))
-        r=dict(found=True,status='found',reason='발견',score=1.,scale=w/template.width,second=0,
-               box=box,point=(px,py),method='uia')
-        if diagnostic:
-            self.last_detection=r
-        return r
-
-    def probe_other_monitors(self,s,options):
-        """A step that searches the monitor it was captured on (chosen
-        automatically) also looks at every monitor now and then, at most
-        every HEAVY_EVERY seconds: the window may have been moved. Once found
-        there, the step searches every monitor for the rest of the run."""
-        if (not s.get('scope_auto') or not s.get('monitor') or s['id'] in self.scope_override
-                or s.get('roi') is not None or (s.get('window_scope') and s.get('window'))):
-            return None
-        now=time.monotonic()
-        if now-self.wide_at.get(s['id'],-1e9)<HEAVY_EVERY:
-            return None
-        self.wide_at[s['id']]=now
-        wide=dict(s,monitor=None,scope_auto=False)
-        r=self.probe_one(wide,None,**dict(options,quick=True,budget=1))
-        if not r['found']:
-            return None
-        self.scope_override.add(s['id'])
-        self.emit('log',f'{s["name"]} · 다른 모니터에서 찾음 · 이번 실행은 전체 화면에서 찾습니다')
-        return r
-
-    def learn(self,s,r):
-        """Remember how the target actually looks on this screen when it was
-        found by a slower, tolerant path (another size, the label's text...).
-        Later searches in this run compare those pixels exactly first.
-        Kept in memory; the editor adds them to the step as other looks only
-        when the project's '찾은 모양 저장' option is on."""
-        method=r.get('method')
-        if not self.native_capture or s.get('anchor') or not r.get('box'):
-            return
-        if method in ('exact_rgb','learned','uia') or (method is None and abs(r.get('scale',1)-1)<.03):
-            return
-        try:
-            model=self.templates[r.get('image') or s['image']]
-            x,y,w,h=_full_box(r,model) if method=='silhouette' else r['box']
-            if w<6 or h<6 or w>4000 or h>4000:
-                return
-            image=self.capture((x,y,w,h))
-            if image.size!=(w,h):
-                return
-        except Exception:
-            return
-        seen=self.learned.setdefault(s['id'],[])
-        key=f'learned:{s["id"]}:{len(seen)}'
-        self.learned_images[key]=(s['id'],image,r.get('dpi',96))
-        if len(self.learned_images)>64:
-            self.learned_images.pop(next(iter(self.learned_images)))
-        self.templates[key]=Model(image)
-        self.p['images'][key]=dict(name='learned',dpi=r.get('dpi',96))
-        seen.append(key)
-        del seen[:-3]
-
-    def probe_learned(self,s,frame,origin,cancel):
-        from recognition_multiscale import exact_anchors
-        pixels=None
-        for key in reversed(self.learned.get(s['id'],[])):
-            model=self.templates[key]
-            if pixels is None:
-                pixels=np.asarray(frame)
-            hits,_=exact_anchors(pixels,model,cancel,2,maximum=8000,candidate_limit=24)
-            if len(hits)>1:
-                return dict(found=False,status='ambiguous',reason='후보 여러 개',box=None,point=None,score=1.)
-            if hits:
-                _,x,y,w,h=hits[0]; ox,oy=origin
-                px=x+min(w-1,round(w*s['offset'][0])); py=y+min(h-1,round(h*s['offset'][1]))
-                return dict(found=True,status='found',reason='발견',score=1.,scale=1,second=0,
-                            box=(x+ox,y+oy,w,h),point=(px+ox,py+oy),method='exact_rgb',image=key)
-        return None
-
-    def probe_near_anchor(self,s,shared_frame,options):
-        anchor=s['anchor']
-        found=self.probe_one(s,anchor['image'],shared_frame=shared_frame,**options)
-        if not found['found']:
-            return dict(found,found=False,box=None,point=None)
-        frame,_,origin=self.probe_cache.frame
-        # A landmark found by its text outline reports the outline's box.
-        ax,ay,aw,ah=_full_box(found,self.templates[anchor['image']])
-        scale=found.get('scale',1) or 1
-        target=self.templates[s['image']]
-        cx=ax+aw/2+anchor.get('dx',0)*scale; cy=ay+ah/2+anchor.get('dy',0)*scale
-        w=max(target.width*scale*3,target.width*scale+60); h=max(target.height*scale*3,target.height*scale+40)
-        ox,oy=origin
-        left=max(ox,round(cx-w/2)); top=max(oy,round(cy-h/2))
-        right=min(ox+frame.width,round(cx+w/2)); bottom=min(oy+frame.height,round(cy+h/2))
-        if right-left<4 or bottom-top<4:
-            return dict(found,found=False,status='not_found',box=None,point=None)
-        rect=(left,top,right-left,bottom-top)
-        crop=frame.crop((left-ox,top-oy,right-ox,bottom-oy))
-        near=dict(s,roi=list(rect),window_scope=False,roi_rel=None,monitor=None)
-        return self.probe_one(near,None,exact_frame=(crop,list(rect)),**options)
-
-    def probe_one(self,s,image=None,*,shared_frame=None,diagnostic=True,budget=1,quick=False,
-                  checkpoint=None,runtime_capture=None,exact_frame=None,heavy=True):
-        roi=self.area(s) if exact_frame is None else exact_frame[1]
-        desktop_rect=None
-        if self.native_capture and (roi is None or shared_frame is not None):
-            from desktop import bounds
-            desktop_rect=bounds()
-        if exact_frame is not None:
-            frame=exact_frame[0]
-        elif shared_frame is not None:
-            frame=shared_frame
-        elif self.shared_capture is not None:
-            try:
-                frame=self.shared_capture.read(roi,self.capture)
-            except Exception as error:
-                raise CaptureError(str(error)) from error
-        elif runtime_capture is not None:
-            frame=runtime_capture.read(roi,self.capture)
-        else:
-            frame=self.capture(roi)
-        if exact_frame is None and desktop_rect is not None and (frame.size!=tuple(desktop_rect[2:]) or bounds()!=desktop_rect):
-            raise CaptureError('화면 배치 변경 중 · 캡처를 다시 확인합니다')
-        if exact_frame is None and shared_frame is not None and roi:
-            ox,oy=desktop_rect[:2] if desktop_rect is not None else (0,0)
-            x,y,w,h=roi
-            frame=frame.crop((x-ox,y-oy,x-ox+w,y-oy+h))
-        if min(frame.size)<2: raise CaptureError('화면 캡처 크기 오류')
-        asset=self.p['images'][image or s['image']]
-        template=self.templates[image or s['image']]
-        if (s['kind']=='condition' or s.get('repeat_while_visible') or
-                template.silhouette is None) and not frame.getbbox():
-            raise CaptureError('화면 판정 불가: 검은 화면')
-        source_dpi=asset.get('dpi')
-        cancel=checkpoint or (lambda:self.check(False))
-        if self.native_capture:
-            from desktop import monitors, bounds, capture_metadata
-            if roi:
-                dpi=capture_metadata(roi).get('dpi',96)
-                regions=[dict(rect=roi,dpi=dpi,device='지정 영역')];origin=roi[:2]
-            else:
-                regions=monitors();origin=desktop_rect[:2]
-                ox,oy,width,height=desktop_rect
-                if bounds()!=desktop_rect or any(
-                        not (ox<=x<x+w<=ox+width and oy<=y<y+h<=oy+height)
-                        for x,y,w,h in (region['rect'] for region in regions)):
-                    raise CaptureError('화면 배치 변경 중 · 캡처를 다시 확인합니다')
-            key = (image or s['image'],tuple(origin),repr(regions),tuple(s['scales']),
-                   s['threshold'],tuple(s['offset']),budget,quick,s.get('color_match',True),heavy)
-            scope=tuple(roi) if roi else None
-            banks=getattr(self.probe_cache,'banks',None)
-            if banks is None:
-                self.probe_cache.banks=banks={}
-            bank=banks.get(scope)
-            if bank is None or (bank[0] is not frame and (
-                    runtime_capture is not None or self.shared_capture is not None or bank[0]!=frame)):
-                if scope not in banks and len(banks)>=3:
-                    banks.pop(next(iter(banks)))
-                bank=(frame,{})
-                banks[scope]=bank
-            results=bank[1]
-            r=results.get(key)
-            if r is None and image is None and self.learned.get(s['id']):
-                r=self.probe_learned(s,frame,origin,cancel)
-                if r is not None:
-                    results[key]=r.copy()
-            if r is None:
-                r=self.search_changed(frame,template,regions,origin,s,source_dpi,key,cancel,
-                                      dict(budget=budget,quick=quick,fast=True,
-                                           color=s.get('color_match',True),heavy=heavy))
-                if len(results)>=48:
-                    results.pop(next(iter(results)))
-                results[key]=r.copy()
-            else:
-                r=r.copy()
-        else:
-            r=match(frame,template,s['threshold'],s['scales'],s['offset'],cancel,
-                    color=s.get('color_match',True))
-            if r['box'] and roi:
-                x,y,w,h=r['box']; px,py=r['point']
-                r.update(box=(x+roi[0],y+roi[1],w,h),point=(px+roi[0],py+roi[1]))
-        used_origin=tuple(roi[:2]) if roi else (tuple(origin) if self.native_capture else (0,0))
-        self.probe_cache.frame=(frame,roi,used_origin)
-        if diagnostic:
-            self.last_frame=frame
-            self.last_origin=used_origin
-            self.last_detection=r
-        return r
-    def search_changed(self,frame,template,regions,origin,s,source_dpi,key,cancel,options):
-        """search_regions, but only over the changed part of the screen when
-        the last search of this same area found nothing (see dirty_tiles)."""
-        from dirty_tiles import changed_rects, empty, margin_for, regions_for
-        args=(s['scales'],source_dpi,s['threshold'],s['offset'],cancel)
-        store=getattr(self.probe_cache,'dirty',None)
-        if store is None:
-            store=self.probe_cache.dirty={}
-        cached=getattr(self.probe_cache,'dirty_pixels',None)
-        if cached is not None and cached[0] is frame:
-            pixels=cached[1]
-        else:
-            pixels=np.asarray(frame)
-            self.probe_cache.dirty_pixels=(frame,pixels)
-        old=store.get(key) if DIRTY_TILES else None
-        r=None
-        if old is not None:
-            rects=changed_rects(old[0],pixels,margin_for(template,s['scales'],source_dpi,regions))
-            if rects==[]:
-                r=old[1].copy()
-            elif rects is not None:
-                part=regions_for(rects,regions,origin)
-                area=sum(r_['rect'][2]*r_['rect'][3] for r_ in regions)
-                if not part:
-                    r=old[1].copy()
-                elif sum(p_['rect'][2]*p_['rect'][3] for p_ in part)<=.5*area:
-                    trial=search_regions(frame,template,part,origin,*args,**options)
-                    if empty(trial):
-                        r=old[1].copy()
-        if r is None:
-            r=search_regions(frame,template,regions,origin,*args,**options)
-        if empty(r):
-            store.pop(key,None)
-            store[key]=(pixels,r.copy())
-            # Keep at most DIRTY_BYTES of remembered screens per search thread
-            # (screens shared by several keys count once); the newest stays.
-            while len(store)>1:
-                arrays={id(v[0]):v[0].nbytes for v in store.values()}
-                if sum(arrays.values())<=DIRTY_BYTES:
-                    break
-                store.pop(next(iter(store)))
-        else:
-            store.pop(key,None)
-        return r
-
-    def note_change(self,sid,changed):
-        """Track, per step, since when its screen has been still."""
-        if changed is None:
-            return
-        if changed:
-            self.still_since.pop(sid,None)
-        else:
-            self.still_since.setdefault(sid,time.monotonic())
-
-    def saving(self,sid):
-        since=self.still_since.get(sid)
-        return SAVER and since is not None and time.monotonic()-since>=SAVER_AFTER
-
-    def poll_interval(self,sid,base):
-        return max(base,SAVER_INTERVAL) if self.saving(sid) else base
-
-    def confirm_target(self, s, previous):
-        if previous.get('method')=='uia':
-            again=self.probe_control(s,False)
-            return again['point'] if again else None
-        x,y,w,h = previous['box']
-        margin=8
-        if self.native_capture:
-            from desktop import bounds
-            bx,by,bw,bh = self.area(s) or bounds()
-            left,top = max(bx,x-margin),max(by,y-margin)
-            right,bottom = min(bx+bw,x+w+margin),min(by+bh,y+h+margin)
-            if right-left < w or bottom-top < h:
-                return None
-            rect = (left,top,right-left,bottom-top)
-            if self.shared_capture is not None:
-                try:
-                    frame=self.shared_capture.confirm(rect,self.capture)
-                except Exception as error:
-                    raise CaptureError(str(error)) from error
-            else:
-                frame = (self.runtime_capture.confirm(rect,self.capture)
-                         if self.runtime_capture is not None else self.capture(rect))
-        else:
-            area = self.area(s)
-            frame = self.capture(area)
-            left,top = area[:2] if area else (0,0)
-        if not frame.getbbox():
-            if s['kind']!='condition' and self.templates[previous.get('image') or s['image']].silhouette is not None:
-                return None
-            raise CaptureError('화면 판정 불가: 검은 화면')
-        local = dict(previous,box=(x-left,y-top,w,h))
-        result=recheck(frame,self.templates[previous.get('image') or s['image']],local,s['threshold'],s['offset'],
-                       lambda:self.check(False),color=s.get('color_match',True))
-        if not result['found']:
-            return None
-        px,py=result['point']
-        return px+left,py+top
-
-    def area(self,s):
-        """Search rectangle: the remembered window when the step is limited to
-        it, otherwise the selected region (None means every monitor)."""
-        if s.get('window_scope') and s.get('window'):
-            from desktop import bounds
-            from window_scope import find_window
-            rect = find_window(s['window'], bounds())
-            if rect is None:
-                raise WindowMissing('대상 창을 기다리는 중입니다')
-            return rect
-        if not (s.get('monitor') or s.get('roi_rel')) or s['id'] in self.scope_override:
-            return s['roi']
-        from search_scope import resolve
-        if self.layout is not None:
-            desktop_rect,displays,find_rect=self.layout()
-        else:
-            from desktop import bounds, monitors
-            from window_scope import window_rect
-            desktop_rect,displays,find_rect=bounds(),monitors(),window_rect
-        rect,note=resolve(s,desktop_rect,displays,find_rect)
-        if note and s['id'] not in self.scope_notes:
-            self.scope_notes.add(s['id'])
-            self.emit('log',f'{s["name"]} · {note}')
-        return rect
+    reach=None      # 12-27: the user's hand on its way to 일시정지 or 정지 (input_gate.Reach)
+    def reached(self):
+        """The real mouse is about to press a button of this run: no input comes in between (not within a gesture)."""
+        return (self.reach is not None and not self.manual and not self.pressed and not self.held_keys
+                and not getattr(self,'atomic',0) and not getattr(self,'gesture_held',None) and self.reach.here())
 
     def check(self,monitor=True):
         if self.cancel.is_set(): raise Halt()
-        pause_start=time.monotonic()
-        if self.paused.is_set():
-            # Nothing stays pressed while paused; it is pressed again on resume.
-            held=self.suspend_inputs()
-            while self.paused.is_set():
-                if self.cancel.wait(.05): raise Halt()
-            self.resume_inputs(held)
-        self.paused_time+=time.monotonic()-pause_start
+        if self.paused.is_set() or self.reached():
+            # Several threads (board, input, flow) can wait in the same pause. The pause is
+            # counted once (F7): each waiter, as it leaves, adds the time since the pause
+            # was last counted, so the one leaving first already sees it (check_first).
+            with self.pause_lock:
+                if self.pause_waiters==0: self.pause_began=time.monotonic()
+                self.pause_waiters+=1
+            try:
+                # Nothing stays pressed while paused; it is pressed again on resume.
+                held=self.suspend_inputs()
+                while self.paused.is_set() or self.reached():
+                    if self.cancel.wait(.05): raise Halt()
+                self.resume_inputs(held)
+            finally:
+                with self.pause_lock:
+                    self.pause_waiters-=1
+                    now=time.monotonic()
+                    if self.pause_began is not None and now>self.pause_began:
+                        self.paused_time+=now-self.pause_began
+                        self.pause_began=now
+                    if self.pause_waiters==0: self.pause_began=None
         if monitor and self.watch_thread is None:
             self.observe_routes()
+        for w in self.watches:
+            if w.get('deadline') is not None and not w.get('force') and self.loop_over(w):
+                w['force']='break'          # P0-02: time limit, checked between any two steps
         now=time.monotonic()
-        if monitor and self.watch_thread is None and now-self.last_watch>.15:
+        if monitor and now-self.last_watch>.15:
             self.last_watch=now
-            for w in self.watches:
-                if not w['s']['watch'] or w['s']['watch_timing']!='during' or w['latched']: continue
+            for w in list(self.watches):
+                cond=w.get('cond','appear' if w['s']['watch'] else None)
+                if not cond or w['s']['watch_timing']!='during' or w['latched']: continue
+                if cond=='appear' and self.watch_thread is not None: continue   # (observe_legacy)
                 try:
-                    r=self.probe(w['s'],w['s']['watch'])
+                    met=self.loop_end_met(w['s'],w)
                 except CaptureError:
                     w['hits']=0
                     continue
-                w['hits']=w['hits']+1 if r['found'] else 0
+                w['hits']=w['hits']+1 if met else 0
                 if w['hits']>=w['s']['stable']: w['latched']=True
+            self.last_watch=time.monotonic()   # counted from the end: a slow search would follow itself
+    def may_give_way(self,s):
+        """12-22: True when this step only waits (a delay, an image it waits
+        for) and the first input after its wait finds its own place again (a
+        click on an image, a click at a point, a drag, a recorded path): the
+        card may let another one send inputs meanwhile without anything of its
+        own going where the other one left the focus. A key, text, scroll or
+        held key after the wait (or a flow that cannot be told) keeps the turn."""
+        # T92 P0-2: only a watch board's card (CardRun) gives way; a tab's
+        # top-level steps run one by one and their next step is not seen here.
+        if not self.may_yield or self.visible_repeat_depth:
+            return False
+        k=s['kind']
+        if k=='image':
+            if s['image_action']=='click':
+                # found: its click comes first; not found: its otherwise, or what follows (T92 P1-4)
+                other=first_input_of(s['otherwise'],self.break_leads_to())
+                return other is True or (other is None and self.first_after() is True)
+            return self.first_after(s['children'],s['otherwise']) is True
+        if k in ('condition','combo','area','value_if'):
+            return self.first_after(s['children'],s['otherwise']) is True
+        if k in ('delay','wait','find'):
+            return self.first_after() is True
+        return False
+    def round_may_give_way(self,s):
+        """Between two rounds of a loop: tabs always let a waiting tab go
+        (12-22). A board's cards only when the next round and the loop's end
+        both go on with an input that finds its place: the complex 20-node
+        check saw a loop end right after the boundary and its key go to the
+        window another card had just clicked (T92+)."""
+        if not self.may_yield:
+            return True
+        after=self.first_after()
+        return first_input_of(s['children'],after) is not False and after is True
+    def first_after(self,*branches):
+        """The first input after the current step: True (finds its place),
+        False (goes to the focus or pointer, or cannot be told), None (none)."""
+        frames=self.__dict__.get('frames',[])
+        memo={}
+        if branches:
+            on_break=self._break_target(frames,memo)
+            got={first_input_of(b,on_break) for b in branches}
+            if None in got:
+                # a branch without an input goes on with what follows (12-23;
+                # it counted as 'cannot be told' before)
+                got=(got-{None})|{self.continue_from(frames,memo)}
+            if False in got: return False
+            return True
+        return self.continue_from(frames,memo)
+    def break_leads_to(self,frames=None):
+        """12-23 (P0-07, complex 20-node): a 'break' goes on after its loop.
+        It counted as an unknown flow, so a card waiting inside a loop that
+        may break kept the input turn for every round (N04: 8 rounds, 8.8 s
+        median, all 19 other cards waiting) even where both the next round
+        and the loop's end begin with a click that finds its place."""
+        frames=self.__dict__.get('frames',[]) if frames is None else frames
+        return self._break_target(frames,{})
+    def _break_target(self,frames,memo):
+        for j in range(len(frames)-1,-1,-1):
+            if frames[j][2]:
+                return self.continue_from(frames[:j],memo)
+        return False      # no loop around it: cannot be told
+    def continue_from(self,frames,memo=None):
+        """The first input when the innermost of these frames goes on;
+        memo: results per frame depth, within one question (T103)."""
+        memo={} if memo is None else memo
+        if len(frames) in memo: return memo[len(frames)]
+        result=True       # the card ends: its turn ends with it
+        for i in range(len(frames)-1,-1,-1):
+            items,at,is_loop=frames[i]
+            on_break=self._break_target(frames[:i+1],memo)
+            got=first_input_of(items[at:],on_break)
+            if is_loop and got is not False and on_break is False:
+                # T103: a loop may end between any two steps (its time, a
+                # watch, its last round): what follows it must find its place
+                # too (on_break is just that for a loop's own frame).
+                result=False; break
+            if got is not None: result=got; break
+            if is_loop:
+                # another round (its first input) or the loop ends (what
+                # follows it): both must find their place (T92 P1-4)
+                if first_input_of(items,on_break) is False: result=False; break
+        memo[len(frames)]=result
+        return result
     def sleep(self,seconds,monitor=True):
         left=seconds
         while left>0:
+            if getattr(self,'yield_ok',False):
+                self.give_way()      # each slice: a card that starts waiting meanwhile goes too
             self.check(monitor)
             if monitor:
                 self.commit_route()
             start=time.monotonic()
             self.cancel.wait(min(.03,left))
             left-=time.monotonic()-start
-    def boundary(self):
-        self.commit_route()
-        if self.gesture_held:
-            return
-        for w in self.watches:
-            if w['latched'] and w['s']['watch_apply']=='action': raise Flow(w['s']['watch_action'],w['s']['id'])
-
-    def press(self,kind,name,down):
-        """Send one key or mouse button change and keep track of what is held."""
-        token=(kind,name)
-        if self.output:
-            self.output('raw',kind,name,down)
-        else:
-            inp=self.input
-            if kind=='key':
-                inp.key(name,down)
-            else:
-                inp.mouse_button(getattr(inp.buttons,name),down)
-        if down:
-            if token not in self.pressed:
-                self.pressed.append(token)
-        elif token in self.pressed:
-            self.pressed.remove(token)
-
-    def release_pressed(self,tokens):
-        """Let go of keys or buttons held by an action, if still held
-        (a pause may already have released them)."""
-        first=None
-        for kind,name in tokens:
-            if (kind,name) in self.pressed:
-                try:
-                    self.press(kind,name,False)
-                except Exception as error:
-                    first=first or error
-        if first is not None:
-            raise first
-
-    def suspend_inputs(self):
-        if not self.pressed:
-            return None
-        position=None
-        if not self.output and any(kind=='button' for kind,_ in self.pressed):
-            try:
-                position=tuple(self.input.mouse.position)
-            except Exception:
-                position=None
-        held=list(self.pressed)
-        for kind,name in reversed(held):
-            try:
-                self.press(kind,name,False)
-            except Exception as error:
-                self.emit('log',f'일시정지 중 입력 해제 실패 · {report("일시정지 해제",error)}')
-        self.emit('log','일시정지 · 누르고 있던 키와 버튼을 뗐습니다')
-        return held,position
-
-    def resume_inputs(self,state):
-        if not state:
-            return
-        held,position=state
-        if position is not None:
-            try:
-                self.input.move_to(*position)
-            except Exception:
-                pass
-        for kind,name in held:
-            self.press(kind,name,True)
-        self.emit('log','계속 · 떼었던 키와 버튼을 다시 눌렀습니다')
-
-    def wait_for_pointer_target(self,x,y):
-        if self.editor_at is None or not self.editor_at(x,y):
-            return False
-        self.emit('input_blocked',None)
-        try:
-            while self.editor_at(x,y):
-                self.sleep(.05)
-            self.check()
-            self.boundary()
-            return True
-        finally:
-            self.emit('input_clear',None)
-
-    def input_turn(self):
-        self.check(False)
-        return self.input_gate.turn(self.cancel) if self.input_gate else nullcontext()
-
-    def guard_elevated(self,kind,args):
-        """Stop with a clear reason instead of sending input that Windows
-        would drop: the receiving window runs as administrator."""
-        import elevation
-        from automation_errors import ElevatedWindow
-        try:
-            if kind in ('click','configured_click','drag'):
-                blocked=elevation.higher_at(*args[:2])
-            elif kind=='event' and 'x' in args[0] and 'y' in args[0] and not args[0].get('anchor'):
-                blocked=elevation.higher_at(args[0]['x'],args[0]['y'])
-            elif kind in ('key','hold','text') or (kind=='event' and args[0]['type']=='key'):
-                blocked=elevation.higher_focus()
-            else:
-                blocked=False
-        except (OSError,ValueError,KeyError,TypeError):
-            blocked=False
-        if blocked:
-            raise ElevatedWindow(f'관리자 권한 창 · {kind}')
-
-    def send(self,kind,*args,revalidate=None,retry_pointer=None):
-        with self.input_turn():
-            self.send_input(kind,*args,revalidate=revalidate,retry_pointer=retry_pointer)
-
-    def send_input(self,kind,*args,revalidate=None,retry_pointer=None):
-        self.check()
-        self.boundary()
-        self.route_frame=None
-        if kind=='configured_click' and self.input_gate and revalidate is not None:
-            args=(*revalidate(),*args[2:])
-        if self.output: self.output(kind,*args); return
-        self.guard_elevated(kind,args)
-        from desktop import Input
-        if not hasattr(self,'input'):self.input=Input()
-        inp=self.input
-        if kind=='click':
-            self.wait_for_pointer_target(*args[:2])
-            inp.click_at(*args[:2],inp.buttons.left);return
-        if kind=='configured_click':
-            x,y,button,clicks,interval=args
-            for i in range(clicks):
-                if i:
-                    self.check()
-                    self.boundary()
-                    if revalidate is not None:
-                        x,y=revalidate()
-                while True:
-                    if self.wait_for_pointer_target(x,y) and revalidate is not None:
-                        x,y=revalidate()
-                        continue
-                    self.check(False)
-                    try:
-                        inp.click_at(x,y,getattr(inp.buttons,button))
-                    except PointerMoved as error:
-                        if retry_pointer is None:
-                            raise
-                        self.report_wait(retry_pointer,0,'moved',public_message(error))
-                        self.sleep(.10)
-                        x,y=revalidate()
-                    else:
-                        break
-                if i+1<clicks:self.sleep(interval)
-            return
-        if kind=='drag':
-            x,y,x2,y2,duration=args
-            self.wait_for_pointer_target(x,y)
-            inp.mouse.position=(x,y)
-            self.press('button','left',True)
-            try:
-                for i in range(1,61):self.sleep(duration/60);inp.mouse.position=(round(x+(x2-x)*i/60),round(y+(y2-y)*i/60))
-            finally:self.release_pressed([('button','left')])
-            return
-        if kind in ('key','hold'):
-            keys=args[0].split('+')
-            try:
-                for key in keys:self.press('key',key,True)
-                if kind=='hold':self.sleep(args[1])
-            finally:
-                self.release_pressed([('key',key) for key in reversed(keys)])
-            return
-        if kind=='text':
-            # One character at a time, so stop and pause take effect mid-text.
-            for character in args[0]:
-                self.check(False)
-                inp.keys.type(character)
-            return
-        if kind=='scroll':
-            self.wait_for_pointer_target(*inp.mouse.position)
-            inp.mouse.scroll(0,args[0]);return
-        if kind=='event':
-            e=args[0]
-            guard=self.wait_for_pointer_target if e['type']=='scroll' or e.get('down',False) else None
-            if 'x' in e and 'y' in e:
-                if e.get('anchor'):
-                    from screen_ui import resolve
-                    point=resolve(e['anchor'],e['type']=='scroll' or e.get('down',False),
-                                  activate=e['type']=='mouse' and e.get('down',False),
-                                  wait_if_covered=guard)
-                else:
-                    point=(e['x'],e['y'])
-                    if guard:
-                        guard(*point)
-                inp.move_to(*point)
-            elif e['type']=='scroll':
-                self.wait_for_pointer_target(*inp.mouse.position)
-            if e['type']=='mouse':
-                self.press('button',e['button'],e['down'])
-            elif e['type']=='scroll':inp.mouse.scroll(e.get('dx',0),e['dy'])
-            elif e['type']=='key':
-                if e.get('target') and (e['down'] or ('key',e['key']) not in self.gesture_held):
-                    from screen_ui import focus_window
-                    focus_window(e['target'])
-                if 'korean_mode' in e:
-                    from keyboard_ime import restore_korean_mode
-                    mode=e['korean_mode']
-                    if not restore_korean_mode(mode) and mode:
-                        raise RuntimeError('대상 창에서 한글 입력 모드를 사용할 수 없습니다.')
-                self.press('key',f'vk:{e["vk"]}' if 'vk' in e else e['key'],e['down'])
-            return
-    def replay_events(self,events,step_id=None):
-        turn=ExitStack()
-        try:
-            for e in events:
-                self.sleep(e['delay'])
-                wait_started=None
-                while True:
-                    try:
-                        if self.input_gate:
-                            if not self.gesture_held:
-                                turn.enter_context(self.input_turn())
-                            self.send_input('event',e)
-                        else:
-                            self.send('event',e)
-                        if wait_started is not None:
-                            self.emit('active',step_id)
-                            self.emit('log','대상 창이 다시 사용 가능해져 녹화 동작을 계속합니다.')
-                        break
-                    except TargetUnavailable as error:
-                        repeating = self.continuous or self.visible_repeat_depth or self.repeat is not None
-                        if not repeating or step_id is None:
-                            raise
-                        if self.gesture_held:
-                            self.emit('log',f'대상 창이 가려져 진행 중이던 녹화 동작을 중단했습니다. · {public_message(error)}')
-                            return False
-                        turn.close()
-                        now=time.monotonic()
-                        if wait_started is None:
-                            wait_started=now
-                            self.emit('log',f'대상 창 대기 · {public_message(error)}')
-                        self.report_wait(step_id,int(now-wait_started),'target_unavailable',public_message(error))
-                        self.sleep(.15)
-                if e['type'] in ('mouse','key'):
-                    token=(e['type'],e.get('button',e.get('key')))
-                    if e['down']:
-                        self.gesture_held.add(token)
-                    else:
-                        self.gesture_held.discard(token)
-                if not self.gesture_held:
-                    turn.close()
-        finally:
-            try:
-                if self.gesture_held and getattr(self,'input',None):
-                    self.input.release()
-            finally:
-                self.gesture_held.clear()
-                turn.close()
-
-    def wait_image(self,s):
-        capture = None
-        if self.native_capture and self.output is None and self.shared_capture is None:
-            from runtime_capture import RuntimeCapture
-            if self.runtime_capture is None:
-                self.runtime_capture = RuntimeCapture()
-            capture = self.runtime_capture
-        if (not self.native_capture or s['kind'] not in ('image','wait')
-                or (s['image_mode']=='once' and not repeat_waits_for_image(s,self.continuous))):
-            return self.poll_image(s,runtime_capture=capture)
-        stop=threading.Event()
-        try:
-            return self.poll_image(s, recovery_stop=stop,runtime_capture=capture)
-        finally:
-            stop.set()
-
-    def start_image_recovery(self,step,stop,result,frame=None,heavy=True):
-        def checkpoint():
-            if stop.is_set() or self.cancel.is_set() or self.paused.is_set():
-                raise Halt()
-        try:
-            candidate=self.probe(step,shared_frame=frame,diagnostic=False,checkpoint=checkpoint,budget=2,
-                                 heavy=heavy)
-            if candidate['found'] and not stop.is_set():
-                result.append(candidate)
-        except (Halt,CaptureError):
-            pass
-        except Exception as error:
-            result.append(error)
-
-    def poll_image(self,s,recovery_stop=None,runtime_capture=None):
-        if self.carried and self.carried[0]==s['id']:
-            _,result=self.carried
-            self.carried=None
-            return result
-        retry_missing=repeat_waits_for_image(s,self.continuous)
-        once=s['kind'] not in ('image','wait') or (s['image_mode']=='once' and not retry_missing)
-        budget=1
-        checks=0
-        elapsed=0.
-        hits=0
-        old=None
-        previous=None
-        recovered=[]
-        next_recovery=time.monotonic()+(.16 if not scoped(s) else .32)
-        recovery_frame=None
-        light_frame=None
-        outage_started=None
-        from stillness import Stillness
-        stillness=Stillness()
-        still_checked=0.
-        full_at=0.
-        last_empty=None
-        self.still_since.pop(s['id'],None)
-        while True:
-            started=time.monotonic()
-            glanced=False
-            paused=self.paused_time
-            self.check()
-            if self.paused_time!=paused:
-                recovery_frame=None
-            self.boundary()
-            quick=False
-            try:
-                point=self.confirm_target(s,previous) if self.native_capture and hits and previous else None
-                if point is None:
-                    quick=recovery_stop is not None
-                    candidate=recovered.pop() if recovered else None
-                    if isinstance(candidate,Exception):
-                        raise candidate
-                    point=self.confirm_target(s,candidate) if candidate else None
-                    if point is not None:
-                        x,y,w,h=candidate['box']
-                        px,py=candidate['point']
-                        r=dict(candidate,point=point,box=(x+point[0]-px,y+point[1]-py,w,h))
-                    else:
-                        r=None
-                        if (last_empty is not None and self.saving(s['id'])
-                                and started-full_at<SAVER_FULL and not recovered):
-                            # Saver: one cheap look at the screen; nothing new
-                            # outside the always-changing spots -> same answer.
-                            glance=self.capture(None)
-                            glanced=True
-                            changed=stillness.update(glance)
-                            still_checked=time.monotonic()
-                            self.note_change(s['id'],changed)
-                            if changed is False:
-                                r=dict(last_empty)
-                        if r is None:
-                            glanced=False
-                            if runtime_capture is not None:
-                                r=self.probe(s,budget=budget,quick=quick,runtime_capture=runtime_capture)
-                            else:
-                                r=self.probe(s,budget=budget,quick=quick)
-                            full_at=time.monotonic()
-                            last_empty=None if r['found'] else dict(r)
-                    if quick and recovery_stop and not glanced and not r['found'] and checks>=2 and started>=next_recovery and (
-                            self.recovery_thread is None or not self.recovery_thread.is_alive()):
-                        frame = self.last_frame
-                        # The last, most expensive rescue pass runs at most every
-                        # HEAVY_EVERY seconds per step: it finds rare targets
-                        # (blurred or tiny icons), and waiting screens otherwise
-                        # spend most of their CPU there. An unchanged screen that
-                        # only had the light pass still gets the heavy one.
-                        every=SAVER_HEAVY if self.saving(s['id']) else HEAVY_EVERY
-                        due=time.monotonic()-self.heavy_at.get(s['id'],-1e9)>=every
-                        if (runtime_capture is None or frame is None or frame is not recovery_frame
-                                or (due and light_frame is frame)):
-                            recovery_frame = frame
-                            light_frame = None if due else frame
-                            if due:
-                                self.heavy_at[s['id']]=time.monotonic()
-                            shared = frame if not scoped(s) else None
-                            worker=threading.Thread(target=self.start_image_recovery,
-                                                    args=(s,recovery_stop,recovered,shared,due),
-                                                    daemon=True,
-                                                    name='ImageMacro precise search')
-                            try:
-                                worker.start()
-                            except (OSError,RuntimeError) as error:
-                                self.emit('log',f'백그라운드 검색 시작 실패 · 일반 검색으로 계속 · {report("백그라운드 검색",error)}')
-                                recovery_stop=None
-                            else:
-                                self.recovery_thread=worker
-                        next_recovery=time.monotonic()+(SAVER_RECOVERY if self.saving(s['id']) else .18)
-                else:
-                    x,y,w,h=previous['box']
-                    px,py=previous['point']
-                    r=dict(previous,point=point,box=(x+point[0]-px,y+point[1]-py,w,h))
-            except CaptureError as error:
-                if self.continuous or retry_missing:
-                    hits,old,previous=0,None,None
-                    self.last_frame=None
-                    if outage_started is None:
-                        outage_started=time.monotonic()
-                        self.emit('log',f'{s["name"]} · 화면 읽기 중단 · {report("화면 읽기",error)}')
-                    self.report_wait(s['id'],int(time.monotonic()-outage_started),
-                                     'target_unavailable' if isinstance(error,WindowMissing) else 'capture_error',public_message(error))
-                    self.sleep(.10)
-                    continue
-                if once or not s.get('wait_forever'):
-                    raise
-                self.last_frame=None
-                r=dict(found=False,status='capture_error',point=None,reason=public_message(error),score=0.)
-            if outage_started is not None:
-                self.emit('log',f'{s["name"]} · 화면 읽기 복구')
-                outage_started=None
-            checks+=1
-            now=time.monotonic()
-            if not glanced and self.last_frame is not None and now-still_checked>=STILL_EVERY:
-                still_checked=now
-                changed=stillness.update(self.last_frame)
-                saving=self.saving(s['id'])
-                self.note_change(s['id'],changed)
-                if saving and changed:
-                    next_recovery=now  # the screen moved again: search fully at once
-            status=r.get('status')
-            if once and status in ('ambiguous','insufficient','incomplete','capture_error'):
-                raise RuntimeError(public_failure(status))
-            point=r['point']
-            near=old is not None and point is not None and max(abs(a-b) for a,b in zip(point,old))<8
-            hits=(hits+1 if near else 1) if r['found'] else 0
-            old=point
-            previous=r if r['found'] else None
-            if once or hits>=s['stable']:
-                if r['found']:
-                    with self.route_lock:
-                        self.seen_images.add(s['id'])
-                    self.learn(s,r)
-                return r
-            budget=min(8,budget*2) if status=='incomplete' and not quick and checks>2 else 1
-            self.report_wait(s['id'],round(elapsed),status,r['reason'])
-            interval = self.poll_interval(s['id'],.010 if recovery_stop is not None else .045)
-            self.sleep(max(0,interval-(time.monotonic()-started)))
-            elapsed+=time.monotonic()-started-(self.paused_time-paused)
-            if not retry_missing and not s.get('wait_forever') and elapsed>=s['timeout']:
-                if s['kind']=='wait' or status in ('ambiguous','insufficient','incomplete'):
-                    raise TimeoutError(public_failure(status))
-                return dict(r,found=False)
-
-    def locate_click(self,source,result,action,retry):
-        settings=dict(source,offset=action['offset'] if action.get('configured_target') or action is source else source['offset'])
-        repeat=source.get('repeat_while_visible',False)
-        while result['found']:
-            try:
-                point=self.confirm_target(settings,result)
-            except CaptureError:
-                if (self.continuous or retry) and not repeat:
-                    self.report_wait(action['id'],0,'capture_error','클릭 위치를 읽을 수 있을 때까지 기다립니다.')
-                    self.sleep(.10)
-                    continue
-                if not retry and not repeat:
-                    raise
-                point=None
-            if point is not None:
-                if self.wait_for_pointer_target(*point):
-                    continue
-                return point,result
-            if not (repeat or retry):
-                break
-            self.report_wait(action['id'],0,'moved','클릭 위치를 새 화면에서 확인합니다.')
-            if repeat:
-                # A changed scene ends this card; do not replay earlier
-                # actions or click the original coordinates.
-                result=self.verify_disappearance(source,result,self.next_image(source),local=False)
-                if result is None:
-                    raise ImageLeft(source['id'])
-            else:
-                self.sleep(.025)
-                result=self.wait_image(source)
-            self.results[source['id']]=(source,result)
-        raise RuntimeError('클릭 직전 대상이 이동하거나 사라짐')
-
-    def click_detected_image(self,source,result,action,retry=False):
-        if self.input_gate:
-            self.parallel_image_click(source,result,action,retry)
-            return
-        point,result=self.locate_click(source,result,action,retry)
-        def revalidate():
-            nonlocal result
-            new_point,result=self.locate_click(source,result,action,retry)
-            return new_point
-        self.emit('log',f'{source["name"]} · 클릭 위치 확인 · {point}')
-        self.send('configured_click',*point,action['button'],action['clicks'],action['interval'],
-                  revalidate=revalidate,
-                  retry_pointer=action['id'] if self.continuous or source.get('repeat_while_visible') else None)
-        self.emit('log',f'{source["name"]} · 클릭 입력 전달')
-
-    def parallel_image_click(self,source,result,action,retry):
-        settings=dict(source,offset=action['offset'] if action.get('configured_target') or action is source
-                      else source['offset'])
-
-        def confirm():
-            try:
-                point=self.confirm_target(settings,result)
-            except CaptureError:
-                point=None
-            if point is None:
-                raise InputTargetChanged()
-            return point
-
-        for index in range(action['clicks']):
-            if index:
-                self.sleep(action['interval'])
-            while True:
-                try:
-                    self.send('configured_click',*result['point'],action['button'],1,0,
-                              revalidate=confirm)
-                    break
-                except (InputTargetChanged,PointerMoved):
-                    if index:
-                        self.emit('log','대상이 바뀌어 남은 클릭을 취소했습니다.')
-                        return
-                    if not (retry or source.get('repeat_while_visible')):
-                        self.emit('log','입력 차례에 이미지가 사라져 클릭하지 않았습니다.')
-                        raise ImageLeft(source['id']) if source['kind']=='image' else RuntimeError(
-                            '클릭 직전 이미지가 사라졌습니다.')
-                    _,result=self.locate_click(source,result,action,retry)
-        self.emit('log',f'{source["name"]} · 클릭 입력 전달')
-
-    def presence(self, image, previous=None, *, budget=1):
-        if previous and previous.get('box') and not image.get('repeat_while_visible'):
-            point=self.confirm_target(image,previous)
-            if point is not None:
-                x,y,w,h=previous['box']
-                px,py=previous['point']
-                return dict(previous,point=point,box=(x+point[0]-px,y+point[1]-py,w,h))
-        return self.probe(image,budget=budget)
-
-    def verify_disappearance(self, image, result, following=None, *, local=True):
-        misses=0
-        missing_since=None
-        # A visible group can briefly lose its image during redraws or overlays.
-        absence_grace=.75 if self.native_capture and image.get('repeat_while_visible') else 0.
-        uncertain=0
-        budget=1
-        next_hits=0
-        next_checks=0
-        next_candidate=None
-        delay=.025
-        while True:
-            self.sleep(delay)
-            delay=.025
-            if following:
-                next_checks+=1
-                detected=self.wait_image_candidate(following)
-                if detected:
-                    near=next_candidate and max(abs(a-b) for a,b in zip(detected['point'],next_candidate['point']))<8
-                    next_hits=next_hits+1 if near else 1
-                    next_candidate=detected
-                    if next_hits>=following['stable']:
-                        self.carried=(following['id'],detected)
-                        self.emit('log',f'{following["name"]} · 다음 이미지 발견')
-                        return None
-                else:
-                    next_hits=0
-                    next_candidate=None
-            try:
-                if (absence_grace and missing_since is not None
-                        and time.monotonic()-self.paused_time-missing_since>=absence_grace):
-                    budget=max(2,budget)
-                current=self.presence(image,result if local else None,budget=budget)
-            except CaptureError:
-                current=dict(found=False,status='capture_error',reason='화면을 읽을 수 없습니다')
-            if current['found']:
-                missing_since=None
-                misses=0
-                if next_hits and next_checks<following['stable']:
-                    result=current
-                    continue
-                return current
-            if current['status']=='not_found':
-                now=time.monotonic()-self.paused_time
-                if missing_since is None:
-                    missing_since=now
-                misses+=1
-                uncertain=0
-                if misses>=2 and now-missing_since>=absence_grace:
-                    if absence_grace and budget<2:
-                        budget=2
-                        delay=0
-                        continue
-                    break
-                budget=1
-                self.report_wait(image['id'],int(now-missing_since),'disappearing',
-                                 '대상이 다시 보이는지 확인합니다')
-                if absence_grace:
-                    # Sample again at the cutoff instead of waiting another full poll.
-                    delay=min(.05,absence_grace-(now-missing_since))
-                elif self.native_capture:
-                    self.sleep(.10)
-            else:
-                misses=0
-                missing_since=None
-                uncertain+=1
-                budget=min(8,budget*2) if current['status']=='incomplete' else 1
-                self.report_wait(image['id'],0,current['status'],current['reason'])
-                if uncertain>=20 and not (self.continuous or image.get('repeat_while_visible')):
-                    raise RuntimeError(public_failure(current['status']))
-        self.emit('log',f'{image["name"]} · 사라짐 확인')
-        return None
-
-    def next_image(self, image):
-        if not image.get('advance_on_next') or self.position is None:
-            return None
-        if self.top_steps[self.position]['id'] != image['id']:
-            return None
-        step=next((step for step in self.top_steps[self.position+1:] if step['enabled']),None)
-        return step if step and step['kind']=='image' else None
-
-    def retry_image_click(self, image):
-        return (repeat_waits_for_image(image,self.continuous)
-                or (image['image_mode']=='wait' and image.get('wait_forever',False)))
-
-    def execute_image_actions(self, image, result):
-        uid=image['id']
-        repeat=image.get('repeat_while_visible',False)
-        iteration=1
-        self.visible_repeat_depth+=int(repeat)
-        try:
-            while True:
-                self.results[uid]=(image,result)
-                if repeat:
-                    self.emit('image_iteration',(uid,iteration))
-                try:
-                    if image['image_action']=='click':
-                        self.click_detected_image(image,result,image,retry=self.retry_image_click(image))
-                    self.execute(image['children'])
-                except ImageLeft as error:
-                    if error.image_id!=uid:
-                        raise
-                    return
-                if not repeat:
-                    return
-                result=self.verify_disappearance(image,self.results[uid][1],self.next_image(image))
-                if result is None:
-                    return
-                iteration+=1
-        finally:
-            self.visible_repeat_depth-=int(repeat)
-
-    def wait_image_candidate(self,image):
-        try:
-            result=self.probe(image)
-        except CaptureError:
-            return None
-        return result if result['found'] else None
-
-    def report_wait(self,uid,seconds,status,reason):
-        event=(uid,seconds,status,reason)
-        if event!=getattr(self,'last_wait_event',None):
-            self.last_wait_event=event
-            self.emit('waiting',event)
-
     def execute(self,items):
-        for s in items:
+        frames=self.__dict__.setdefault('frames',[])
+        frame=[items,0,self.__dict__.pop('entering_loop',False)]
+        frames.append(frame)
+        try:
+            self._execute(items,frame)
+        finally:
+            frames.pop()
+            self.yield_ok=False
+    def _execute(self,items,frame):
+        at=0
+        while at<len(items):
+            s=items[at]; at+=1; frame[1]=at
             self.check(); self.boundary()
             if not s['enabled']: continue
-            self.last_wait_event=None
+            self.last_wait_event=None; sent_before=getattr(self,'sent_inputs',0)
             self.emit('active',s['id']); k=s['kind']
+            # 12-22: may this step's wait give the input turn away (give_way)?
+            self.yield_ok=self.may_give_way(s)
             try:
-                self.sleep(s.get('before',0))
+                self.sleep(self.paced(s.get('before',0)))
                 self.in_action=k in ('record','point','drag','key','hold','text','scroll','click')
                 if k in ('image','wait','find','condition'):
+                    # v69 (repeat): what it found in an earlier round is no
+                    # answer to this one. A search that failed and was skipped
+                    # left it there, and the click after it went to that place.
+                    self.results.pop(s['id'],None)
                     r=self.wait_image(s)
+                    for again in range(s.get('retry_count',0) if k=='image' else 0):
+                        # Only a finished search that found nothing comes here
+                        # (an undecided one raised), and nothing was sent yet.
+                        if r['found']: break
+                        self.emit('log',f'{s["name"]} · 다시 찾기 {again+1}/{s["retry_count"]}')
+                        self.sleep(self.paced(s.get('retry_wait',1.)))
+                        r=self.wait_image(s)
                     self.results[s['id']]=(s,r)
+                    self.yield_ok=False
+                    if self.first_input is not None and r['found'] and self.first_input[2]!=s['id']:
+                        self.first_input=None      # a newer screen was recognised since
                     if r['found']:
                         label='대상 후보 발견' if k=='image' else '인식 완료'
+                        self.emit('seen',s['id'])
                         self.emit('log',f'{s["name"]} · {label} · {r.get("scale",1):.0%} · 위치 {r.get("point")}')
                     if k=='image':
                         if r['found']:
-                            self.execute_image_actions(s,r)
-                        elif s['otherwise']:self.execute(s['otherwise'])
+                            self.act_on_image(s,r)
+                        elif s['otherwise']:self.run_otherwise(s,r)
                         else:
-                            scope = ('모든 모니터' if not scoped(s) else
+                            scope = ('모든 모니터' if not scoped(s) and self.p.get('run_scope') is None else
+                                     '움직일 곳' if not scoped(s) else
                                      '대상 창' if s.get('window_scope') and s.get('window') else '지정 영역')
                             raise TimeoutError(f'{public_failure(r.get("status"))} · {scope}')
-                    elif k=='condition': self.execute(s['children'] if r['found'] else s['otherwise'])
+                    elif k=='condition':
+                        # v69 (fix 2): 'otherwise' only on a proven absence.
+                        if not r['found']:
+                            r=self.settle_rival(s,r)
+                            # T105 B2: a picture confirmed only at its refused
+                            # place answers the condition; it is no click
+                            # source (the whole screen was not searched again).
+                            self.results[s['id']]=(s,dict(r,found=False,status='not_found',code='rival')
+                                                   if r.get('known_look') else r)
+                        if r['found']: self.execute(s['children'])
+                        elif s['otherwise']: self.run_otherwise(s,r)
+                        elif not self.absent_proven(s,r):
+                            # nothing to run either way (T104 #3): noted, the run goes on
+                            self.emit('log',f'{s["name"]} · 조건을 확인하지 못함 · 아닐 때 단계 없음')
                     elif not r['found']: raise RuntimeError(public_failure(r.get('status')))
                 elif k=='click':
                     source=self.results.get(s['source'])
                     if not source or not source[1]['found']:
-                        raise RuntimeError('클릭할 인식 결과가 없습니다.')
+                        raise RuntimeError('클릭할 인식 결과가 없어요.')
                     image,found=source
                     retry=self.retry_image_click(image)
                     if s.get('configured_target') or self.input_gate:
                         self.click_detected_image(image,found,s,retry=retry)
                     else:
                         point,_=self.locate_click(image,found,s,retry)
-                        self.send('click',*point)
+                        self.send('click',*point,revalidate=lambda:self.locate_click(image,found,s,retry)[0])
                 elif k=='point': self.send('configured_click',s['x'],s['y'],s['button'],s['clicks'],s['interval'])
                 elif k=='drag': self.send('drag',s['x'],s['y'],s['x2'],s['y2'],max(.1,s['seconds']))
                 elif k=='key': self.send('key',s['key'])
                 elif k=='hold':self.send('hold',s['key'],s['seconds'])
                 elif k=='text':self.send('text',s['text'])
                 elif k=='scroll':self.send('scroll',s['scroll'])
-                elif k=='delay': self.sleep(s['seconds'])
+                elif k=='delay':
+                    if s['seconds']>0: self.time_given()
+                    self.give_way()
+                    self.sleep(self.paced(s['seconds']))
+                    if self.screen_reader is not None and s['seconds']>0:
+                        self.screen_reader.forget()
                 elif k=='value_set':
                     name=s['var'].strip()
-                    old=self.values.get(name,0)
-                    self.values[name]=s['amount'] if s['op']=='set' else old+s['amount']
+                    with self.values_lock:      # cards of a board run at once (T92)
+                        old=self.values.get(name,0)
+                        self.values[name]=s['amount'] if s['op']=='set' else old+s['amount']
                     self.emit('log',f'{name} = {self.values[name]}')
                 elif k=='value_if':
                     name=s['var'].strip()
@@ -1453,50 +948,222 @@ class Runner(Workflow):
                     self.emit('log',f'{name} {self.values.get(name,0)} · {s["amount"]} {VALUE_TESTS[s["test"]]} · {"맞음" if holds else "아님"}')
                     self.execute(s['children'] if holds else s['otherwise'])
                 elif k=='record':
-                    if self.replay_events(s['events'],s['id']) is False:
+                    if self.replay_events(s['events'],s['id'],s.get('speed',1.)) is False:
                         self.in_action=False
                         self.emit('step_skipped',s['id'])
                         self.boundary()
                         continue
                 elif k=='loop': self.loop(s)
+                elif k=='combo':
+                    import combo_watch
+                    combo_watch.wait_combo(self,s)
+                elif k=='area':
+                    import scene_steps
+                    scene_steps.wait_area(self,s)
+                elif k=='snap':
+                    import scene_steps
+                    scene_steps.snap(self,s)
                 elif k in ('break','continue'): raise Flow(k)
                 elif k=='stop':
                     self.emit('log',s['name']+' · 작업 순서에서 정지 요청')
                     raise Halt()
                 self.in_action=False
+                self.yield_ok=False
                 self.emit('step_done',s['id'])
+                self.fail_tries.pop(s['id'],None)
                 self.emit('log',s['name']+' · 완료'); self.boundary()
-            except (Halt,Flow,Jump,ImageLeft):
-                self.in_action=False
+            except (Halt,Flow,Jump,ImageLeft,OutOfScope,FailGoto):
+                # OutOfScope (P0-01) stops the run whatever the step's failure setting says.
+                self.in_action=False; self.yield_ok=False
                 raise
             except Exception as e:
-                self.in_action=False
+                self.in_action=False; self.yield_ok=False
+                self.failed_step=s['id']; self.failed_error=e
                 said=report(f'{s["name"]} 단계 ({k})',e)
+                self.step_sent=getattr(self,'sent_inputs',0)!=sent_before
                 self.emit('step_error',(s['id'],said))
                 self.emit('log',s['name']+' · 오류: '+said)
-                if s['failure']=='stop': raise
+                again=self.on_failure(s,items,said)
+                if again is not None: at=again
+            else:
+                # Outside the row's try (T10): a failure of the linked row is
+                # handled by that row's own failure setting, not this one's.
+                if s.get('then'): self.follow_row(s)
+    def follow_row(self,s):
+        """v68: the line from the end of this row to the start of another:
+        that row runs next as part of this path (its image is looked for,
+        then its steps). Only from a row's start step; a row that is off is
+        passed by."""
+        steps=self.p.get('steps',())
+        if not any(t is s for t in steps): return
+        target=next((t for t in steps if t['id']==s['then']),None)
+        if target is None or not target['enabled']: return
+        depth=getattr(self,'row_depth',0)
+        if depth>=ROW_DEPTH: raise SafetyStop('줄 연결이 너무 깊어요 (순환 방지)')
+        self.emit('transition',(s['id'],target['id']))
+        self.emit('log',f'{s["name"]} → {target["name"]} · 다음 줄로 이어서 실행')
+        self.row_depth=depth+1
+        try: self.execute([target])
+        finally: self.row_depth=depth
+    def on_failure(self,s,items,said):
+        """P1-07: what a failed step does. Returns the index to go on from
+        (None: the next step). A step that already sent input is never
+        repeated (stop instead): a second press could land twice."""
+        how=s['failure']
+        if how=='skip': return None
+        if how=='pause':
+            self.emit('log',s['name']+' · 실패해서 일시정지 · 계속하면 다음 단계부터')
+            self.emit('fail_pause',s['id']); self.paused.set(); self.check(); return None
+        if how=='retry':
+            tries=self.fail_tries.get(s['id'],0)
+            if self.step_sent:
+                self.emit('log',s['name']+' · 이미 입력을 보내 다시 하지 않고 멈춤'); raise SafetyStop(said)
+            if tries>=s.get('fail_retries',1):
+                # v69 (repeat): the next round has its retries again (a step
+                # that failed once inside a skipped node never retried after).
+                self.fail_tries.pop(s['id'],None)
+                raise self.step_failed(said)
+            self.fail_tries[s['id']]=tries+1
+            self.emit('log',f'{s["name"]} · 실패해서 다시 {tries+1}/{s.get("fail_retries",1)}')
+            return items.index(s)
+        if how=='goto':
+            target=next((i for i,c in enumerate(items) if c['id']==s.get('fail_target')),None)
+            top=s.get('fail_target') in getattr(self,'index',{})
+            if target is None and not top: raise self.step_failed(said+' · 실패 때 갈 단계가 없음')
+            now=time.monotonic()
+            if now-self.fail_jump_at>JUMP_WINDOW: self.fail_jumps=0
+            self.fail_jumps+=1
+            if self.fail_jumps>JUMP_CAP: raise SafetyStop(f'실패 때 이동이 {JUMP_CAP}번을 넘어 멈춤 (순환 방지)')
+            if now-self.fail_jump_at<JUMP_GAP: self.sleep(JUMP_GAP-(now-self.fail_jump_at))
+            self.fail_jump_at=time.monotonic()
+            if target is None:
+                self.emit('log',s['name']+' · 실패해서 다른 단계로 이동'); raise FailGoto(s['fail_target'])
+            self.emit('log',f'{s["name"]} · 실패해서 {items[target]["name"]}{after(items[target]["name"],"으로","로")} 이동')
+            return target
+        raise self.step_failed(said)
+    def step_failed(self,said):
+        """The error a failed step ends with: a safety stop when what failed
+        was a safety check (the pointer, the input target, the input device,
+        the screen), else a plain error."""
+        if isinstance(getattr(self,'failed_error',None),SAFETY_ERRORS): return SafetyStop(said)
+        return RuntimeError(said)
+    def act_on_image(self,s,r):
+        """The card's actions. An image that left before the first input
+        (while paused, or by another tab's input) is waited for again."""
+        guarded=self.first_input is None
+        if s['image_action']=='click' or not self.lane_depth:
+            self.enter_window_at(r.get('point'))      # v69: its window's line, before the checks
+        if guarded:
+            # Recorded before the bundle waits for its turn (T66): another
+            # tab's input meanwhile makes the first input check again.
+            self.guard_first(s['id'],lambda:self.confirm_target(s,r) is not None)
+        with self.input_bundle():
+            self._act_on_image(s,r,guarded)
+    def _act_on_image(self,s,r,guarded):
+        first,lost_at=True,None
+        while True:
+            if guarded and not first:
+                found=r
+                self.guard_first(s['id'],lambda:self.confirm_target(s,found) is not None)
+            first=lost=False
+            sent=getattr(self,'sent_inputs',0)
+            try:
+                left=self.execute_image_actions(s,r)
+            except LeftAtClick as error:
+                if error.image_id!=s['id']: raise
+                lost_at=lost_at or time.monotonic()-self.paused_time
+                self.may_look_again(s,sent,lost_at)
+                left=lost=True
+            finally:
+                if guarded: self.first_input=None
+            if not left or not (guarded or lost):
+                return
+            self.emit('log',f'{s["name"]} · 입력 전에 사라져 다시 찾아요')
+            kept,self.yield_ok=getattr(self,'yield_ok',False),lost or getattr(self,'yield_ok',False)
+            try: r=self.wait_image(s)         # (a click is confirmed again: others may send meanwhile)
+            finally: self.yield_ok=kept
+            self.results[s['id']]=(s,r)
+            if not r['found']:
+                if s['otherwise']:
+                    self.run_otherwise(s,r)
+                    return
+                raise TimeoutError(public_failure(r.get('status')))
+
+    def may_look_again(self,s,sent,since):
+        """A picture that left at its click is looked for again within the step's own time, if nothing was sent for it."""
+        endless=repeat_waits_for_image(s,self.continuous) or (s['image_mode']=='wait' and s.get('wait_forever',False))
+        if getattr(self,'sent_inputs',0)!=sent or not endless and (
+                s['image_mode']!='wait' or time.monotonic()-self.paused_time-since>=s['timeout']):       # (a pause is no waiting)
+            raise RuntimeError('클릭 직전 이미지가 사라졌어요.')
+
+    def run_otherwise(self,s,r):
+        """v69 (fix 2): a step's 'otherwise' runs only on a proven absence;
+        undecided sends nothing (T104 #4: image steps as conditions)."""
+        if self.absent_proven(s,r):
+            self.execute(s['otherwise'])
+            return
+        self.emit('log',f'{s["name"]} · 확인하지 못해 아닐 때 단계를 실행하지 않음')
+        raise RuntimeError(UNDECIDED_TEXT)
     def loop(self,s):
-        w=dict(s=s,hits=0,latched=False)
+        """P0-02: one repeat group. It ends after its count, never (until
+        stopped), after a time, or when its end condition is met: the watch
+        image appears or is gone, or its conditions hold (end_group). The
+        condition is checked before each round, after each round or between
+        any two steps ('during', independent of the steps' own actions).
+        max_rounds / max_seconds guard every kind except 'count'."""
+        if 'keys_to' in s and self.output is None:
+            raise RuntimeError('키보드 노드는 노드 매크로에서만 실행할 수 있어요.')     # its window is only known there
+        end=s.get('end','count')
+        if not any(c.get('enabled',True) for c in s['children']):
+            raise RuntimeError('반복 안에 실행할 단계가 없어요.')
+        cond=end if end in ('appear','disappear','combo') else ('appear' if s['watch'] else None)
+        timing=s.get('watch_timing','during')
+        rounds=s['count'] if end=='count' else (s.get('max_rounds',0) or None)
+        seconds=[v for v in (s.get('max_seconds',0),s.get('end_seconds',60.) if end=='time' else 0) if v]
+        w=dict(s=s,hits=0,latched=False,cond=cond if timing=='during' else None,force=None,
+               started=time.monotonic(),paused=self.paused_time,deadline=min(seconds) if seconds else None)
         with self.route_lock:
             self.watches.append(w)
         self.last_watch=0
+        outer=getattr(self,'round_sent',0)
         try:
-            for i in range(s['count']):
-                self.emit('iteration',(s['id'],i+1,s['count']))
-                self.emit('log',s['name']+f' · {i+1}/{s["count"]}회')
+            i=0
+            while rounds is None or i<rounds:
+                if self.loop_over(w):
+                    self.emit('log',s['name']+(' · 정한 시간이 지나 반복을 끝냄' if end=='time' else ' · 최대 시간에 닿아 반복을 끝냄'))
+                    break
+                if cond and timing=='before': self.settle_after_input()
+                if cond and timing=='before' and self.loop_end_met(s,w):
+                    if s['watch_action']=='stop':
+                        self.emit('log',s['name']+' · 끝낼 조건이 충족되어 정지'); raise Halt()
+                    self.emit('log',s['name']+' · 시작 전에 끝낼 조건이 충족됨')
+                    break
+                if i and cond and timing=='during' and s['watch_action']!='continue' and self.shown_end(s,w):
+                    if s['watch_action']=='stop':
+                        self.emit('log',s['name']+' · 끝낼 조건이 충족되어 정지'); raise Halt()
+                    break
+                if i and self.round_may_give_way(s):
+                    self.bundle_boundary()   # a safe boundary among tabs (12-22)
+                i+=1
+                if i>1: self.round_sent=self.sent_inputs     # (combo_watch.reached_again)
+                self.emit('iteration',(s['id'],i,rounds or 0))
+                self.emit('log',s['name']+(f' · {i}/{rounds}회' if rounds else f' · {i}회째'))
                 try:
+                    self.entering_loop=True
                     self.execute(s['children'])
-                    if s['watch'] and s['watch_timing']=='after':
+                    if cond and timing=='after':
+                        self.settle_after_input()
                         while True:
                             try:
-                                w['latched']=self.probe(s,s['watch'])['found']
+                                w['latched']=bool(self.loop_end_met(s,w))
                                 break
                             except CaptureError as error:
                                 if not self.continuous:
                                     raise
                                 self.report_wait(s['id'],0,'capture_error',public_message(error))
                                 self.sleep(.10)
-                    if w['latched']: raise Flow(s['watch_action'],s['id'])
+                    if w['latched'] or w['force']:
+                        raise Flow(w['force'] or s['watch_action'],s['id'])
                 except Flow as f:
                     if f.action=='stop':
                         self.emit('log',s['name']+' · 감시 조건이 충족되어 정지')
@@ -1505,28 +1172,133 @@ class Runner(Workflow):
                     if f.action=='break': break
                     with self.route_lock:
                         w['latched']=False; w['hits']=0
+            else:
+                if rounds and end!='count':
+                    self.emit('log',s['name']+f' · 최대 {rounds}회에 닿아 반복을 끝냄')
         finally:
+            self.round_sent=outer
             with self.route_lock:
                 self.watches.remove(w)
+    def paced(self,seconds):
+        """P1-03: a wait the user set, at the run's speed (1.5x: 3 s -> 2 s)."""
+        return seconds/self.speed
+    def set_speed(self,speed):
+        """Changed while running: the next wait uses it; the project keeps its own."""
+        if not .5<=float(speed)<=1.5: raise ValueError('전체 속도는 0.5~1.5배속이에요.')
+        self.speed=float(speed)
+    def loop_elapsed(self,w):
+        return time.monotonic()-w['started']-(self.paused_time-w['paused'])
+    def loop_over(self,w):
+        return w['deadline'] is not None and self.loop_elapsed(w)>=w['deadline']
+    def shown_end(self,s,w):
+        """Did this round's own input bring the end? Looked at before the next round acts:
+        the checks between steps run beside it, and a quick round clicked on past the end
+        (12-27: '다음' pressed 15 times where 4 lead to '완료')."""
+        at=getattr(self,'input_at',None)
+        if w['latched'] or at is None or at<=w.get('looked',w['started']): return w['latched']
+        self.settle_after_input()
+        w['looked']=time.monotonic()
+        try: return bool(self.loop_end_met(s,w))
+        except CaptureError: return False
+    def loop_end_met(self,s,w):
+        """True when the group's end condition holds on a fresh read. An
+        undecided search ('hold') is never taken for 'gone'."""
+        cond=w.get('cond_kind') or (s.get('end') if s.get('end') in ('appear','disappear','combo') else 'appear')
+        if cond in ('appear','disappear'):
+            if cond=='appear':
+                return bool(self.probe(s,s['watch'])['found'])
+            import combo
+            r=self.probe(s,s['watch'],budget=PROOF_BUDGET if s['id'] in self.proof_first else 1)
+            if combo.observe(r)=='hold' and r.get('code')=='budget' and s['id'] not in self.proof_first:
+                # 12-24: a screen full of like shapes; a thorough look, as a condition's.
+                self.proof_first.add(s['id'])
+                r=self.probe(s,s['watch'],budget=PROOF_BUDGET)
+            return combo.observe(r)=='absent'
+        import combo_watch
+        watch=w.get('combo')
+        if watch is None:
+            group=dict(step('combo'),**{k:v for k,v in s.get('end_group',{}).items()},id=s['id']+':end',name=s['name'])
+            watch=w['combo']=combo_watch.ComboWatch(self,group)
+        frame=combo_watch._desktop(self) if self.native_capture else self.capture(self.area(watch.group))
+        ev=watch.evaluate(frame,object())
+        self.emit('combo',(s['id'],ev['observed'],ev['verdict']))
+        return ev['verdict']=='true'
     def run(self):
+        from run_speed import FullSpeed
+        with FullSpeed():
+            self._run()
+    def _run(self):
         try:
+            if self.native_capture:
+                threading.Thread(target=self.prepare_large,daemon=True,name='Image Macro prepare').start()
             self.execute_workflow()
             self.emit('state','완료')
         except Halt: self.emit('state','정지됨')
         except Exception as e: self.emit('log',report('실행',e)); self.emit('state','오류')
         finally:
             self.watch_stop.set()
+            if getattr(self,'scene_captures',None):
+                import scene_steps
+                scene_steps.close(self)
             if self.watch_thread:
                 self.watch_thread.join(.20)
             if self.recovery_thread:
-                self.recovery_thread.join(.20)
+                try:
+                    self.recovery_thread.result(.20)
+                except Exception:
+                    pass
+            if self.recovery_pool is not None:
+                self.recovery_pool.shutdown(wait=False,cancel_futures=True)
             try:
-                if self.runtime_capture is not None:
-                    capture,self.runtime_capture = self.runtime_capture,None
-                    capture.close()
-                if not self.output and hasattr(self,'input'):
+                for name in ('screen_reader','runtime_capture'):
+                    if getattr(self,name) is not None:
+                        getattr(self,name).close()
+                        setattr(self,name,None)
+                if self.output is None and hasattr(self,'input'):
                     self.input.release()
             except Exception as error:
                 self.emit('log',f'입력 정리 중 오류 · {report("입력 정리",error)}')
             finally:
+                diagnostics.flush()
+                self.drop_screens()
                 self.emit('done',None)
+
+    def drop_screens(self):
+        """The run is over: let go of the screens it kept (12-22, T70).
+
+        Callbacks of its futures and its first-input check point back at the
+        runner, so a finished runner sits in a reference cycle and whatever
+        screens it held stayed until Python's full collection ran: stopping
+        and starting again piled them up (phase 5 of the soak, 300 s: 1,710
+        MB at most, 1,047 MB on average; with a collection after each stop
+        1,067 / 558 MB). What is read after a run (learned looks, values,
+        results, stats) is kept."""
+        self.carried=self.first_input=None
+        self.route_frame=None          # (last_frame stays: '읽은 화면' and the preview show it)
+        # probe_cache is not swapped: a search still ending on a pool thread
+        # would read the new one half-filled (review T73). It goes with the runner.
+        self.recovery_thread=None
+        self.recovery_rest=0.
+
+
+def _adopt(*parts):
+    """K01: the Runner's parts live in their own files but run in this
+    module's namespace, so every name they use resolves here, as it did when
+    they were written in this file."""
+    import types
+    for part in parts:
+        for name, value in list(vars(part).items()):
+            wrapper = None
+            if isinstance(value, (staticmethod, classmethod)):
+                wrapper, value = type(value), value.__func__
+            if not isinstance(value, types.FunctionType):
+                continue
+            moved = types.FunctionType(value.__code__, globals(), value.__name__, value.__defaults__,
+                                       value.__closure__)
+            moved.__kwdefaults__ = value.__kwdefaults__
+            moved.__doc__, moved.__qualname__ = value.__doc__, value.__qualname__
+            moved.__dict__.update(value.__dict__)
+            setattr(part, name, wrapper(moved) if wrapper else moved)
+
+
+_adopt(SearchMixin, InputMixin, WaitMixin)
