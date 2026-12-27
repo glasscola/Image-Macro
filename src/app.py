@@ -1388,7 +1388,7 @@ class App(EditorShell,EditorTools,PictureLibrary,QuickInputUI,AppExtras,Schedule
         elif kind=='iteration':
             uid,a,b=value
             # P0-04: 반복 2/10, or the round number when it has no count.
-            self.set_state(uid,'running',f'반복 {a}/{b}' if b else f'반복 {a}회째')
+            self.set_state(uid,'running',em.round_words(a,b))
             loop=self.locate(uid)[2]
             for s in core.walk(loop['children']):
                 if self.states.pop(s['id'],None):

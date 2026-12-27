@@ -192,4 +192,4 @@ class TabEditor:
             loop = next(node for node in core.walk(tab_steps(self.project,index)) if node['id']==value[0])
             for child in core.walk(loop['children']):
                 self.states.pop(child['id'],None)
-            self.set_state(value[0],'running',f'{value[1]} / {value[2]}회')
+            self.set_state(value[0],'running',em.round_words(value[1],value[2]))

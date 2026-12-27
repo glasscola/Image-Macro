@@ -487,7 +487,7 @@ class RowView(Dropping, Finding, Looking, FlowView):
                                             max(1, round((2 if chosen else 1.4) * t.SCALE[0]))),
                      'nw', tags + ('bandbox',))
         state, note = app.states.get(s['id'], ('', ''))
-        title = f'반복 {note}' if state == 'running' and note else em.loop_words(s)
+        title = (note if '반복' in note else f'반복 {note}') if state == 'running' and note else em.loop_words(s)
         if not s['enabled']:
             title += ' · 꺼짐'
         self.text(n.x + 16, n.y + HEAD / 2 + 2, title, 15, True, t.CHOSEN_INK if s['enabled'] else t.OFF_INK, room=n.w - 30, tags=tags)

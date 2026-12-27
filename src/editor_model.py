@@ -965,6 +965,11 @@ def loop_words(step):
             'appear': '보일 때까지 반복', 'disappear': '사라질 때까지 반복', 'combo': '조건까지 반복'}.get(end, '반복')
 
 
+def round_words(done, total):
+    """Which round a repeat is in; without a total when it ends another way."""
+    return f'반복 {done}/{total}' if total else f'반복 {done}회째'
+
+
 def key_node_words(step):
     """Whose keys a node that begins by keyboard presses, and how often."""
     to = step['keys_to']

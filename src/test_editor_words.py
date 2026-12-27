@@ -256,7 +256,12 @@ class SmallWindowTest(unittest.TestCase):
         panel = opened()
         panel.switches['forever'].invoke()
         self.assertEqual(str(panel.field.entry.cget('state')), 'disabled')
-        panel.switches['again'].invoke()             # one step only: this one can be chosen, and only one of the two
+        self.assertNotIn('again', panel.switches)    # each time the image comes back: only for a work that begins with an image
+        panel.cancel()
+        with patch.object(em, 'begins_with_image', return_value=True):
+            panel = opened()
+        panel.switches['forever'].invoke()
+        panel.switches['again'].invoke()             # and only one of the two
         self.assertEqual((panel.switches['forever'].value, panel.value()), (False, (0, True)))
         panel.cancel()
         self.assertEqual((a.tab_options['workflow_repeats'], a.cycle_button.cget('text')), (50, '50회'))
@@ -771,6 +776,26 @@ class SmallWindowTest(unittest.TestCase):
         word = text('n:b:' + first)['실행 중 · 1/2']
         title = next(b for k, b in text('n:lane:' + node['id']).items() if k.startswith('메모 창'))
         self.assertGreaterEqual(word[1], title[3] - t.px(3))
+        a.states.clear()
+
+    def test_a_running_repeat_says_repeat_once(self):
+        # 12-27: the frame read '반복 반복 1/4' while it ran; a hidden tab said '3 / 0회' for a repeat without a count.
+        a = self.narrow()
+        self.fresh()
+        image, loop = core.step('image'), dict(core.step('loop'), count=4)
+        loop['children'] = [dict(core.step('key'), key='p'), core.step('delay')]
+        a.start_empty('nodes')
+        a.tab_steps[:] = [image, loop]
+        a.render()
+        a.update()
+        v, c = a.view, a.view.canvas
+        self.addCleanup(self.fresh)
+        for note, want in ((em.round_words(1, 4), '반복 1/4'), (em.round_words(3, 0), '반복 3회째'), ('실행 중', '반복 실행 중')):
+            a.set_state(loop['id'], 'running', note)
+            v.paint(loop['id'])
+            words = [c.itemcget(i, 'text') for i in c.find_all() if c.type(i) == 'text']
+            self.assertIn(want, words)
+            self.assertFalse([w for w in words if w.count('반복') > 1])
         a.states.clear()
 
     def test_a_small_window_is_seen_when_it_is_drawn(self):
