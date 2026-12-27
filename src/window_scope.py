@@ -105,23 +105,38 @@ def window_at(x, y):
     return describe(hwnd) if hwnd else None
 
 
-def _match(spec):
-    """(handle, rect) of the remembered window, or None.
-
-    Same program and window class are required; an exact title is preferred,
-    otherwise the front-most matching window is used."""
-    if not spec:
-        return None
+def _candidates(spec):
+    """[(same title too?, (handle, rect))] of the windows of the same program and class."""
     candidates = []
+    if not spec:
+        return candidates
     for hwnd, rect in _windows():
         if _text(hwnd, user32.GetClassNameW, 256) != spec.get('cls'):
             continue
         if spec.get('exe') and _exe(_pid(hwnd)) != spec['exe']:
             continue
         candidates.append((_text(hwnd, user32.GetWindowTextW) == spec.get('title'), (hwnd, rect)))
+    return candidates
+
+
+def _match(spec):
+    """(handle, rect) of the remembered window, or None.
+
+    Same program and window class are required; an exact title is preferred,
+    otherwise the front-most matching window is used."""
+    candidates = _candidates(spec)
     if not candidates:
         return None
     return next((item for exact, item in candidates if exact), candidates[0][1])
+
+
+def sure(spec):
+    """(handle, rect) only when it cannot be another window: the only one of
+    its title, or the only one of its program and class. None otherwise."""
+    candidates = _candidates(spec)
+    named = [item for exact, item in candidates if exact]
+    found = named or [item for _, item in candidates]
+    return found[0] if len(found) == 1 else None
 
 
 def window_rect(spec):

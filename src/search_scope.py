@@ -4,7 +4,9 @@ One of four choices, stored on the step:
   all      every monitor (roi None, no monitor)
   monitor  one monitor, kept by its device name ('\\\\.\\DISPLAY2'); its number
            is shown to the user. A missing monitor is waited for (never every monitor).
-  window   the remembered window (window_scope True)
+  window   the remembered window (window_scope True). It is waited for when it is
+           gone; a condition (scope_auto True) then looks everywhere instead: a
+           closed pop-up is 'not there', not something to wait for (12-27).
   rect     a boundary the user drew (roi). When the step knows its window,
            roi_rel keeps the boundary relative to that window so it follows
            the window when it moves; without the window the absolute roi is used.
@@ -64,7 +66,8 @@ def apply(s, kind, *, monitor=None, roi=None, window_rect=None):
     if kind == 'monitor':
         values.update(monitor=monitor)
     elif kind == 'window':
-        values.update(window_scope=bool(s.get('window')))
+        inside = bool(s.get('window'))
+        values.update(window_scope=inside, scope_auto=inside and s.get('kind') == 'combo')
     elif kind == 'rect':
         x, y, w, h = roi
         values.update(roi=[int(x), int(y), int(w), int(h)], scope_explicit=True)

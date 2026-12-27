@@ -14,6 +14,7 @@ import message_box as messagebox
 import search_scope
 import tiles
 import ui_theme as t
+import window_scope
 from words import after
 
 STATES = (('on', '있음'), ('off', '없음'), ('any', '무시'))
@@ -52,6 +53,21 @@ def words(draft):
     return text
 
 
+def captured_in(taken):
+    """The window a capture lies wholly in, or None."""
+    window, around, rect = ((taken or {}).get(k) for k in ('window', 'window_rect', 'rect'))
+    if not (window and around and rect):
+        return None
+    (x, y, w, h), (a, b, c, d) = rect, around
+    return copy.deepcopy(window) if a <= x and b <= y and x + w <= a + c and y + h <= b + d else None
+
+
+def same_window(window, taken):
+    """Is the window kept so far, beyond doubt, the one this was captured in?"""
+    found = window_scope.sure(window)
+    return bool(found and found[0] == taken.get('handle'))
+
+
 class ConditionPage(tk.Frame):
     name = 'condition'
 
@@ -65,6 +81,7 @@ class ConditionPage(tk.Frame):
         self.pos = at[1] if at else 0
         self.seen, self.verdict, self.row, self.reason = {}, None, None, ''
         self.last_check = self.short = None         # short: drawn for little room
+        self.range_chosen = False       # 찾을 범위 was chosen here: a picture does not change it
         self.before, self.later, self.shown = [], [], None      # what is not in the work yet has its own 실행 취소
         self.draft = self.read(replace or self.end_step() or core.step('combo'))
         if not replace and not end_of:
@@ -196,16 +213,37 @@ class ConditionPage(tk.Frame):
             self.draft['match'] = 'all'
         self.set(timing=key)
 
-    def add_image(self, uid, into=None):
+    def range_for(self, taken):
+        """12-27: a condition looks in the window all its pictures were captured
+        in (about four times as fast for '없음'), and everywhere as soon as
+        one is from elsewhere. taken: the capture (app.last_selection), None for
+        a file or the library. True: the range became the whole screen again."""
+        d, chosen = self.draft, self.app.tab_options.get('search_scope')
+        kind, empty = search_scope.mode(d), not any(True for _ in combo.leaves(d['conditions']))
+        if kind not in ('all', 'window') or kind == 'all' and (
+                not empty or self.range_chosen or isinstance(chosen, dict) and chosen.get('kind') != 'window'):
+            return False
+        window = captured_in(taken)
+        if empty:
+            d['window'] = window
+        elif window is None or not same_window(d['window'], taken):
+            d['window'] = None
+        search_scope.apply(d, 'window' if d['window'] else 'all')
+        return kind == 'window' and not d['window'] and not empty
+
+    def add_image(self, uid, into=None, taken=None):
         rows = self.draft['conditions'] if into is None else into['conditions']
         if uid in {c.get('image') for c in rows}:
             self.app.refuse('이미 이 조건에 있는 이미지예요.')
         elif len(rows) >= combo.MAX_CONDITIONS:
             self.app.refuse(f'한 조건에는 {combo.MAX_CONDITIONS}개까지 넣을 수 있어요.')
         else:
+            wider = self.range_for(taken)
             rows.append(dict(image=uid, state='on'))
             self.row = uid
             self.changed()
+            if wider:
+                self.app.say('다른 곳의 이미지가 들어와서 찾을 범위를 전체 화면으로 바꿨어요.')
 
     def pick(self, anchor, into=None):
         app = self.app
@@ -220,10 +258,10 @@ class ConditionPage(tk.Frame):
         from screen_ui import select_screen
 
         def picked(image, roi):
-            made = []
+            made, taken = [], getattr(self.app, 'last_selection', None)
             name = self.app.name_of(image, f'이미지 {len(em.library(self.app.project)) + 1}')
             if self.app.edit(lambda: made.append(self.app.asset(image, name, roi))):
-                self.add_image(made[0], into)
+                self.add_image(made[0], into, taken)
         select_screen(self.app, 'image', picked)
 
     def files(self, into):
@@ -505,7 +543,8 @@ class ConditionPage(tk.Frame):
             panel.number('제한 시간', float(d['within']), *combo.WITHIN_RANGE, lambda n: self.set(within=n), '초')
             panel.label('위에서부터 차례로, 제한 시간 안에 나타나야 해요.', 12, fg=t.MUTED)
         panel.menu('찾을 범위', search_scope.label(d), lambda: app.scope_choices([d], lambda _, v: self.set_scope(**v)))
-        panel.label('‘없음’은 이 범위를 끝까지 찾아도 없을 때만 인정해요.', 12, fg=t.MUTED)
+        panel.label('‘없음’은 이 범위를 끝까지 찾아도 없을 때만 인정해요.'
+                    + (' 그 창이 닫혀 있거나 어느 창인지 확실하지 않으면 전체 화면에서 찾아요.' if search_scope.mode(d) == 'window' else ''), 12, fg=t.MUTED)
         found = app.step_of(self.uid) if self.uid else None
         if not found:
             return
@@ -516,6 +555,7 @@ class ConditionPage(tk.Frame):
         b.configure(command=lambda: app.add_menu(b, at=(s['children'], len(s['children'])), owner=s))
 
     def set_scope(self, kind, monitor=None, roi=None):
+        self.range_chosen = True
         self.app.apply_scope([self.draft], kind, monitor, roi)
         self.changed()
 

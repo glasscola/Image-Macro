@@ -64,6 +64,7 @@ class ComboWatch:
         self.sequence = combo.SequenceTracker(len(combo.effective(self.conditions)), group.get('within', 10.), reads) \
             if self.timing == 'sequence' else None
         self.paused_at = getattr(runner, 'paused_time', 0)
+        self.place = self.window_now()       # its window before the first screen is read
         self.changes = {}            # image -> its dirty-tile record
         self.budgets = {}            # image -> the budget its last full search ended with
         self.last = None             # last evaluation (for the editor / diagnostics)
@@ -78,11 +79,34 @@ class ComboWatch:
             raise Halt()           # its run is gone: nothing is searched for it
         return runner
 
+    def window_now(self):
+        """Where the window this condition looks in is, or None: it is gone, or
+        it could be another one. (Only a condition's own range, search_scope.)"""
+        g = self.group
+        if not (g.get('scope_auto') and g.get('window_scope') and g.get('window')):
+            return None
+        from desktop import bounds
+        from window_scope import clip, sure
+        found = sure(g['window'])
+        return clip(found[1], bounds()) if found else None
+
+    def looking(self):
+        """The group with the area of this one look, the same for all its pictures.
+        12-27: only its window, when that stood at the same place before the
+        screen was read and after; otherwise everywhere, as without a window.
+        ('없음' must never come from a window that closed, moved or is another.)"""
+        g = self.group
+        if not (g.get('scope_auto') and g.get('window_scope') and g.get('window')):
+            return g
+        before, self.place = self.place, self.window_now()
+        steady = self.place is not None and self.place == before
+        return dict(g, window=None, window_scope=False, scope_auto=False, roi=list(self.place) if steady else None, roi_rel=None, monitor=None)
+
     def search_on(self, frame_image, quick_first=True):
-        runner = self.runner
+        runner, group = self.runner, self.looking()
 
         def search(image):
-            s = condition_step(self.group, image)
+            s = condition_step(group, image)
             runner.probe_cache.dirty = self.changes.setdefault(image, {})
             if quick_first:
                 r = runner.probe(s, shared_frame=frame_image, diagnostic=False, quick=True, heavy=False, budget=1)

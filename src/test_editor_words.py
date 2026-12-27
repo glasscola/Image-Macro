@@ -968,6 +968,64 @@ class SmallWindowTest(unittest.TestCase):
             self.assertTrue(a.leave_page())
         self.assertEqual((a.page, [s['kind'] for s in a.tab_steps]), (None, ['combo']))
 
+    def test_a_condition_looks_in_the_window_of_its_pictures(self):
+        # 12-27: 'none' took 1.7 s over the whole screen, whatever window the picture came from
+        from PIL import Image
+        import search_scope
+        a = self.narrow()
+        one, two = (dict(title=n, cls='Test', exe='test.exe') for n in ('가상 창', '다른 창'))
+        around, handles = (0, 0, 400, 300), {'가상 창': 1, '다른 창': 2}
+
+        def taking(page, window, rect=(10, 10, 60, 30)):
+            n = len(a.project['images'])
+
+            def screen(app, mode, fn):
+                app.last_selection = dict(window=window, window_rect=around, rect=rect, handle=handles.get((window or {}).get('title')))
+                fn(Image.new('RGB', rect[2:], (n * 40 % 255, 90, 200 - n * 20)), rect)
+                app.last_selection = None
+            with patch('screen_ui.select_screen', screen), \
+                    patch('window_scope.sure', lambda w: w and (handles[w['title']], around)), \
+                    patch.object(a, 'name_of', lambda *k: f'그림 {n}'):
+                page.capture(None)
+            return search_scope.mode(page.draft), (page.draft['window'] or {}).get('title')
+
+        def page():
+            if a.page is not None:
+                a.page.cancel()
+            self.fresh()
+            a.start_empty('image')
+            return a.combo_dialog()
+        p = page()
+        self.assertEqual(taking(p, one), ('window', '가상 창'))
+        self.assertEqual(taking(p, one), ('window', '가상 창'))
+        p.undo()
+        self.assertEqual((len(p.draft['conditions']), search_scope.mode(p.draft)), (1, 'window'))
+        p.make()
+        s = next(q for q in a.tab_steps if q['kind'] == 'combo')
+        self.assertTrue(s['window_scope'] and s['scope_auto'])
+        core.validate(a.project)
+        p = a.page                                          # kept: a picture from elsewhere widens it
+        self.assertEqual(taking(p, two), ('all', None))
+        s = next(q for q in a.tab_steps if q['kind'] == 'combo')
+        self.assertEqual((search_scope.mode(s), s['window'], len(s['conditions'])), ('all', None, 2))
+        self.assertEqual(taking(p, one), ('all', None), 'the other one is still in it')
+        a.undo(), a.undo()
+        p = page()
+        self.assertEqual(taking(p, one, (380, 10, 60, 30)), ('all', None), 'partly outside its window')
+        p = page()
+        self.assertEqual(taking(p, None), ('all', None))
+        self.assertEqual(taking(p, one), ('all', None))
+        p = page()
+        self.assertEqual(taking(p, one), ('window', '가상 창'))
+        made = []
+        a.edit(lambda: made.append(a.asset(Image.new('RGB', (50, 20), 'navy'), '파일', keep=False)))
+        p.add_image(made[0])                                # a file or the library: its window is not known
+        self.assertEqual(search_scope.mode(p.draft), 'all')
+        p = page()
+        p.set_scope('all')                                  # chosen by hand: stays
+        self.assertEqual(taking(p, one)[0], 'all')
+        p.cancel()
+
     def test_the_tab_that_is_on_leads_back_to_its_list(self):
         a = self.narrow()
         self.fresh()

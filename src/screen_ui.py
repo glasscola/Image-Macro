@@ -337,7 +337,7 @@ def select_screen(app, mode, callback, cancelled=lambda: None):
                         control = None
                 # The capture dialog checks the new image against this screen.
                 app.last_selection = dict(frame=frame, origin=(x,y), displays=displays,
-                                          rect=result[1], window=window, control=control, window_rect=around)
+                                          rect=result[1], window=window, control=control, window_rect=around, handle=handle)
                 app.deiconify()
                 callback(*result)
                 app.last_selection = None   # a picture of all monitors: only who took it keeps it

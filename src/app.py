@@ -639,7 +639,7 @@ class App(EditorShell,EditorTools,PictureLibrary,QuickInputUI,AppExtras,Schedule
                     from window_scope import window_rect
                     scope.apply(s,'rect',roi=chosen['roi'],window_rect=window_rect(s['window']) if s.get('window') else None)
                 return
-            if (options.get('board') or self.making is not None) and s.get('window'):
+            if (options.get('board') or self.making is not None) and s.get('window') and s['kind']!='combo':
                 scope.apply(s,'window')       # a node looks after its own window (12-24)
         except Exception:
             pass

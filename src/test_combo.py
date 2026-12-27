@@ -377,6 +377,79 @@ class SearchDepthTest(unittest.TestCase):
         self.assertEqual((asked[:first], asked[first:]), ([(True, 1), (False, 2), (False, deep)], [(True, 1), (False, deep)]))
 
 
+class OwnWindowTest(unittest.TestCase):
+    """12-27: a condition looks in the window its pictures were captured in,
+    but only while that is beyond doubt; otherwise everywhere, as before."""
+    WINDOW = dict(title='가상 창', cls='Test', exe='test.exe')
+
+    def looks(self, places):
+        """The area of each look; places[0] is where the window was before the first."""
+        import types
+        from unittest.mock import patch
+        import combo_watch
+        import search_scope
+        g = core.step('combo')
+        g.update(conditions=[dict(image='a', state='off'), dict(image='b', state='on')], window=dict(self.WINDOW))
+        search_scope.apply(g, 'window')
+        self.assertTrue(g['scope_auto'] and g['window_scope'])
+        places, seen = iter(places), []
+
+        class Runner:
+            probe_cache = types.SimpleNamespace()
+
+            def probe(self, s, **k):
+                seen.append((s['roi'], s['window_scope']))
+                return dict(FOUND)
+        runner = Runner()
+        out = []
+        with patch('desktop.bounds', lambda: (0, 0, 1000, 800)), \
+                patch('window_scope.sure', lambda spec: (lambda r: r and (1, r))(next(places))):
+            watch = combo_watch.ComboWatch(runner, g)
+            while True:
+                try:
+                    search = watch.search_on(object())
+                except StopIteration:
+                    return out
+                seen.clear()
+                search('a'), search('b')
+                self.assertEqual(seen[0], seen[1], 'both pictures in one area')
+                self.assertFalse(seen[0][1])
+                out.append(seen[0][0])
+
+    def test_only_a_window_that_stays_is_looked_in(self):
+        here, there = (10, 20, 300, 200), (60, 20, 300, 200)
+        self.assertEqual(self.looks([here, here, here]), [list(here)] * 2)
+        self.assertEqual(self.looks([here, there, there]), [None, list(there)], 'moved while the screen was read')
+        self.assertEqual(self.looks([here, here, None, None]), [list(here), None, None], 'closed: not waited for')
+        self.assertEqual(self.looks([None, here, here]), [None, list(here)], 'opened just now')
+        self.assertEqual(self.looks([(900, 0, 300, 200)] * 2), [[900, 0, 100, 200]], 'what is off the screen is left out')
+
+    def test_a_window_that_could_be_another_is_not_taken(self):
+        from unittest.mock import patch
+        import window_scope
+        title = {1: '가상 창', 2: '다른 제목', 3: '가상 창'}
+        for windows, wanted in (([1], 1), ([2], 2), ([1, 2], 1), ([2, 1], 1), ([1, 3], None), ([], None)):
+            with self.subTest(windows), patch.object(window_scope, '_windows', lambda: [(w, (0, 0, 9, 9)) for w in windows]), \
+                    patch.object(window_scope, '_exe', lambda pid: 'test.exe'), patch.object(window_scope, '_pid', lambda w: w), \
+                    patch.object(window_scope, '_text', lambda w, get, size=512: 'Test' if size == 256 else title[w]):
+                found = window_scope.sure(self.WINDOW)
+                self.assertEqual(found and found[0], wanted)
+        with patch.object(window_scope, '_windows', lambda: [(2, (0, 0, 9, 9)), (4, (0, 0, 9, 9))]), \
+                patch.object(window_scope, '_exe', lambda pid: 'test.exe'), patch.object(window_scope, '_pid', lambda w: w), \
+                patch.object(window_scope, '_text', lambda w, get, size=512: 'Test' if size == 256 else '다른 제목'):
+            self.assertIsNone(window_scope.sure(self.WINDOW), 'two, none of its title')
+
+    def test_the_check_now_looks_where_the_run_looks(self):
+        import combo_check
+        self.assertIn('window', combo_check.SCOPE_KEYS)
+
+    def test_an_image_step_still_waits_for_its_window(self):
+        import search_scope
+        s = dict(core.step('image'), window=dict(self.WINDOW))
+        search_scope.apply(s, 'window')
+        self.assertEqual((s['window_scope'], s['scope_auto']), (True, False))
+
+
 class RepeatWaitTest(unittest.TestCase):
     """In a repeated workflow a group waits until it holds, like an image
     step; a single run keeps the step's time limit."""

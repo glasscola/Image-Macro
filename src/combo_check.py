@@ -7,7 +7,7 @@ from combo_watch import ComboWatch, _desktop
 
 
 
-SCOPE_KEYS = ('roi', 'roi_rel', 'monitor', 'scope_auto', 'window_scope', 'scope_explicit')
+SCOPE_KEYS = ('roi', 'roi_rel', 'monitor', 'scope_auto', 'window_scope', 'scope_explicit', 'window')
 
 
 def limited_hold(evaluation):
